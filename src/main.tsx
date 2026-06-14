@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import {
   Archive,
   BookOpen,
+  Bot,
   Braces,
   ClipboardList,
   Database,
@@ -10,9 +11,14 @@ import {
   FileText,
   Pause,
   Play,
+  Plus,
   RefreshCw,
+  Save,
   Settings2,
+  ScrollText,
+  Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import "./styles.css";
 
@@ -33,7 +39,12 @@ type PromptVersion = {
   version: number;
   name: string;
   purpose: string;
+  task_kind: string;
+  source: "system" | "user";
   content: string;
+  system_prompt: string;
+  user_prompt: string;
+  is_default: boolean;
   artifact_count: number;
 };
 
@@ -44,6 +55,7 @@ type ParameterVersion = {
   name: string;
   config: ParameterConfig;
   artifact_count: number;
+  is_default: boolean;
 };
 
 type ParameterConfig = {
@@ -75,6 +87,27 @@ type ParameterConfig = {
   };
 };
 
+type LlmProviderConfig = {
+  id: number;
+  name: string;
+  base_url: string;
+  api_key_set: boolean;
+  enabled: boolean;
+  models: LlmModelConfig[];
+};
+
+type LlmModelConfig = {
+  id: number;
+  provider_id: number;
+  model_id: string;
+  max_tokens: number;
+  enabled: boolean;
+  default_batch_summary: boolean;
+  default_state_delta: boolean;
+  model_route_id?: number | null;
+  route_label?: string | null;
+};
+
 type Job = {
   id: number;
   text_id: number;
@@ -82,6 +115,7 @@ type Job = {
   prompt_version_id: number;
   parameter_version_id: number;
   model_route_id: number;
+  model_label: string;
   status: string;
   total_chunks: number;
   processed_chunks: number;
@@ -113,6 +147,7 @@ type BatchSummary = {
   prompt_version_id: number;
   parameter_version_id: number;
   model_route_id: number;
+  model_label: string;
   schema_version: number;
   json_parse_status: string;
   validation_status: string;
@@ -121,11 +156,7 @@ type BatchSummary = {
   content: Record<string, unknown>;
 };
 
-const defaultPrompt = `你是长篇叙事文本整理助手。
-请仅基于输入原文生成合法 JSON。
-JSON key 使用英文，字符串值使用简体中文。
-不要编造原文没有的信息，低价值内容应压缩或丢弃。
-输出字段必须包含 schema_version、batch_index、chunk_range、chapters、narrative_summary、key_events、character_changes、new_foreshadowing、resolved_foreshadowing、compressed_low_value_content。`;
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:27789";
 
 const defaultConfig: ParameterConfig = {
   schema_version: 1,
@@ -152,15 +183,38 @@ const defaultConfig: ParameterConfig = {
   },
   chapter_rules: {
     enabled: true,
-    patterns: ["第*章", "第*回", "Chapter *"],
+    patterns: [
+      "第[零一二三四五六七八九十百千万\\d]+章",
+      "第[零一二三四五六七八九十百千万\\d]+节",
+      "Chapter\\s+\\d+",
+      "CHAPTER\\s+\\d+",
+      "开篇",
+      "开头",
+    ],
   },
 };
+
+const fallbackBatchSystemPrompt = `你是中文长篇网文剧情压缩助手。
+目标是降维压缩，而不是结构化扩写。
+只保留会影响后续剧情理解的信息。
+重复描写、寒暄、赶路、氛围铺垫、无新信息对话和水文应压缩或丢弃。
+不编造原文没有的信息。
+输出必须是合法 JSON object。
+JSON key 使用指定英文 key，所有字符串值必须使用简体中文。`;
+
+const fallbackBatchUserPrompt = `请阅读输入 chunk，输出一个 JSON 对象，至少包含：
+summary、key_events、character_state_changes、open_threads、resolved_threads、discarded_filler。
+
+summary 必须具备叙事可读性，不能写成元说明式开头。
+key_events 只记录真正影响后续理解的事件。
+discarded_filler 用一句话概括被压缩或丢弃的水文。`;
 
 const tabs = [
   { id: "texts", label: "文本库", icon: BookOpen },
   { id: "jobs", label: "任务", icon: ClipboardList },
-  { id: "summaries", label: "摘要", icon: Braces },
-  { id: "prompts", label: "提示词", icon: FileText },
+  { id: "batch", label: "Batch Summary", icon: ScrollText },
+  { id: "prompts", label: "任务 Prompt", icon: FileText },
+  { id: "providers", label: "模型配置", icon: Bot },
   { id: "parameters", label: "参数", icon: Settings2 },
   { id: "exports", label: "导出", icon: Archive },
 ] as const;
@@ -171,7 +225,9 @@ function App() {
   const [activeTab, setActiveTab] = React.useState<TabId>("texts");
   const [texts, setTexts] = React.useState<TextItem[]>([]);
   const [prompts, setPrompts] = React.useState<PromptVersion[]>([]);
+  const [promptDefaults, setPromptDefaults] = React.useState<PromptVersion[]>([]);
   const [parameters, setParameters] = React.useState<ParameterVersion[]>([]);
+  const [providers, setProviders] = React.useState<LlmProviderConfig[]>([]);
   const [jobs, setJobs] = React.useState<Job[]>([]);
   const [selectedJobId, setSelectedJobId] = React.useState<number | null>(null);
   const [progress, setProgress] = React.useState<JobProgress | null>(null);
@@ -180,15 +236,19 @@ function App() {
   const [status, setStatus] = React.useState("未连接");
 
   const refreshAll = React.useCallback(async () => {
-    const [textsData, promptsData, parametersData, jobsData] = await Promise.all([
+    const [textsData, promptsData, defaultsData, parametersData, providersData, jobsData] = await Promise.all([
       api<TextItem[]>("/api/texts"),
       api<PromptVersion[]>("/api/prompts"),
+      api<PromptVersion[]>("/api/prompt-defaults"),
       api<ParameterVersion[]>("/api/parameters"),
+      api<LlmProviderConfig[]>("/api/llm-providers"),
       api<Job[]>("/api/jobs"),
     ]);
     setTexts(textsData);
     setPrompts(promptsData);
+    setPromptDefaults(defaultsData);
     setParameters(parametersData);
+    setProviders(providersData);
     setJobs(jobsData);
     if (!selectedJobId && jobsData.length > 0) {
       setSelectedJobId(jobsData[0].id);
@@ -197,13 +257,14 @@ function App() {
   }, [selectedJobId]);
 
   React.useEffect(() => {
-    refreshAll().catch((error) => setStatus(error.message));
+    refreshAll().catch((error: Error) => setStatus(error.message));
   }, [refreshAll]);
 
   React.useEffect(() => {
     if (!selectedJobId) {
       setProgress(null);
       setSummaries([]);
+      setSelectedSummary(null);
       return;
     }
     let stopped = false;
@@ -214,13 +275,16 @@ function App() {
       ]);
       if (!stopped) {
         setProgress(progressData);
+        setJobs((current) =>
+          current.map((job) => (job.id === progressData.job.id ? progressData.job : job)),
+        );
         setSummaries(summaryData);
-        setSelectedSummary((current) => current ?? summaryData[0] ?? null);
+        setSelectedSummary((current) => (current?.job_id === selectedJobId ? current : null));
       }
     };
-    load().catch((error) => setStatus(error.message));
+    load().catch((error: Error) => setStatus(error.message));
     const timer = window.setInterval(() => {
-      load().catch((error) => setStatus(error.message));
+      load().catch((error: Error) => setStatus(error.message));
     }, 2500);
     return () => {
       stopped = true;
@@ -269,14 +333,13 @@ function App() {
           </button>
         </header>
 
-        {activeTab === "texts" && (
-          <TextsView texts={texts} onUploaded={refreshAll} />
-        )}
+        {activeTab === "texts" && <TextsView texts={texts} onUploaded={refreshAll} />}
         {activeTab === "jobs" && (
           <JobsView
             texts={texts}
             prompts={prompts}
             parameters={parameters}
+            providers={providers}
             jobs={jobs}
             selectedJob={selectedJob}
             progress={progress}
@@ -285,19 +348,26 @@ function App() {
             onChanged={refreshAll}
           />
         )}
-        {activeTab === "summaries" && (
-          <SummariesView
+        {activeTab === "batch" && (
+          <BatchSummaryView
+            texts={texts}
+            jobs={jobs}
+            selectedJobId={selectedJobId}
             summaries={summaries}
             selectedSummary={selectedSummary}
             onSelect={setSelectedSummary}
+            onSelectJob={setSelectedJobId}
+            onOpenJob={(jobId) => {
+              setSelectedJobId(jobId);
+              setActiveTab("jobs");
+            }}
           />
         )}
         {activeTab === "prompts" && (
-          <PromptsView prompts={prompts} onChanged={refreshAll} />
+          <PromptsView prompts={prompts} defaults={promptDefaults} onChanged={refreshAll} />
         )}
-        {activeTab === "parameters" && (
-          <ParametersView parameters={parameters} onChanged={refreshAll} />
-        )}
+        {activeTab === "providers" && <ProvidersView providers={providers} onChanged={refreshAll} />}
+        {activeTab === "parameters" && <ParametersView parameters={parameters} onChanged={refreshAll} />}
         {activeTab === "exports" && <ExportsView jobs={jobs} selectedJobId={selectedJobId} />}
       </main>
     </div>
@@ -308,18 +378,25 @@ function TextsView({ texts, onUploaded }: { texts: TextItem[]; onUploaded: () =>
   const [file, setFile] = React.useState<File | null>(null);
   const [title, setTitle] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState("");
 
   const upload = async () => {
     if (!file) return;
     setBusy(true);
-    const body = new FormData();
-    body.append("file", file);
-    body.append("title", title);
-    await api("/api/texts", { method: "POST", body });
-    setFile(null);
-    setTitle("");
-    setBusy(false);
-    await onUploaded();
+    setError("");
+    try {
+      const body = new FormData();
+      body.append("file", file);
+      body.append("title", title);
+      await api("/api/texts", { method: "POST", body });
+      setFile(null);
+      setTitle("");
+      await onUploaded();
+    } catch (uploadError) {
+      setError(uploadError instanceof Error ? uploadError.message : "上传失败");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -341,6 +418,7 @@ function TextsView({ texts, onUploaded }: { texts: TextItem[]; onUploaded: () =>
           <Upload size={16} />
           <span>{busy ? "上传中" : "上传"}</span>
         </button>
+        {error && <p className="error-text">{error}</p>}
       </div>
       <TablePanel title="已上传文本">
         <table>
@@ -374,33 +452,60 @@ function JobsView(props: {
   texts: TextItem[];
   prompts: PromptVersion[];
   parameters: ParameterVersion[];
+  providers: LlmProviderConfig[];
   jobs: Job[];
   selectedJob: Job | null;
   progress: JobProgress | null;
   selectedJobId: number | null;
-  onSelectedJob: (id: number) => void;
+  onSelectedJob: (id: number | null) => void;
   onChanged: () => Promise<void>;
 }) {
+  const [showCreate, setShowCreate] = React.useState(false);
+  const [detailJobId, setDetailJobId] = React.useState<number | null>(null);
   const [textId, setTextId] = React.useState("");
   const [promptId, setPromptId] = React.useState("");
   const [parameterId, setParameterId] = React.useState("");
+  const [modelRouteId, setModelRouteId] = React.useState("");
+  const batchPrompts = props.prompts.filter((prompt) => prompt.task_kind === "batch_summary");
+  const enabledModels = props.providers.flatMap((provider) =>
+    provider.models
+      .filter((model) => provider.enabled && model.enabled && model.model_route_id)
+      .map((model) => ({
+        routeId: String(model.model_route_id),
+        label: model.route_label ?? `${provider.name}:${model.model_id}`,
+        defaultBatchSummary: model.default_batch_summary,
+      })),
+  );
+  const defaultBatchModel = enabledModels.find((model) => model.defaultBatchSummary);
+  const preferredModelRouteId = defaultBatchModel?.routeId || enabledModels[0]?.routeId || "1";
+  const defaultParameter = props.parameters.find((parameter) => parameter.is_default);
+  const preferredParameterId = String(defaultParameter?.id ?? props.parameters[0]?.id ?? "");
 
   React.useEffect(() => {
     setTextId((current) => current || String(props.texts[0]?.id ?? ""));
-    setPromptId((current) => current || String(props.prompts[0]?.id ?? ""));
-    setParameterId((current) => current || String(props.parameters[0]?.id ?? ""));
-  }, [props.texts, props.prompts, props.parameters]);
+    setPromptId((current) => current || String(batchPrompts[0]?.id ?? ""));
+    setParameterId((current) =>
+      current && props.parameters.some((parameter) => String(parameter.id) === current)
+        ? current
+        : preferredParameterId,
+    );
+    setModelRouteId((current) =>
+      current && (current === "1" || enabledModels.some((model) => model.routeId === current)) ? current : preferredModelRouteId,
+    );
+  }, [props.texts, batchPrompts, props.parameters, enabledModels, preferredModelRouteId, preferredParameterId]);
 
   const createJob = async () => {
     const result = await api<{ id: number }>("/api/jobs", {
       method: "POST",
       body: JSON.stringify({
         text_id: Number(textId),
-        prompt_version_id: Number(promptId),
+        prompt_version_id: promptId ? Number(promptId) : undefined,
         parameter_version_id: Number(parameterId),
+        model_route_id: Number(modelRouteId),
       }),
     });
     props.onSelectedJob(result.id);
+    setShowCreate(false);
     await props.onChanged();
   };
 
@@ -414,18 +519,258 @@ function JobsView(props: {
     await props.onChanged();
   };
 
-  const percent = Math.round((props.progress?.percent_batches ?? 0) * 100);
+  const remove = async (job: Job) => {
+    const ok = window.confirm(`删除任务 #${job.id}？这会删除该任务生成的摘要、事件和请求记录，但不会删除文本库中的输入文件。`);
+    if (!ok) return;
+    await api(`/api/jobs/${job.id}`, { method: "DELETE" });
+    if (props.selectedJobId === job.id) {
+      props.onSelectedJob(null);
+    }
+    if (detailJobId === job.id) {
+      setDetailJobId(null);
+    }
+    await props.onChanged();
+  };
+
+  const openDetail = (job: Job) => {
+    props.onSelectedJob(job.id);
+    setDetailJobId(job.id);
+  };
+
+  const detailJob =
+    props.progress?.job.id === detailJobId
+      ? props.progress.job
+      : props.jobs.find((job) => job.id === detailJobId) ?? null;
+  const detailProgress =
+    detailJob && props.progress?.job.id === detailJob.id ? props.progress : null;
+  const detailPercent =
+    detailJob && detailJob.total_batches > 0
+      ? Math.round((detailJob.completed_batches / detailJob.total_batches) * 100)
+      : 0;
 
   return (
-    <section className="workspace-grid">
-      <div className="panel">
+    <section className="task-page">
+      <div className="panel task-list-panel">
         <div className="panel-heading">
-          <h2>创建任务</h2>
-          <ClipboardList size={18} />
+          <h2>任务列表</h2>
+          <button
+            className="primary"
+            onClick={() => {
+              setModelRouteId(preferredModelRouteId);
+              setParameterId(preferredParameterId);
+              setShowCreate(true);
+            }}
+          >
+            <Plus size={16} />
+            <span>新建</span>
+          </button>
         </div>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>文本</th>
+                <th>状态</th>
+                <th>模型</th>
+                <th>Prompt</th>
+                <th>Batch</th>
+                <th>更新</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {props.jobs.map((job) => (
+                <tr
+                  key={job.id}
+                  className={job.id === props.selectedJobId ? "selected" : ""}
+                  onClick={() => props.onSelectedJob(job.id)}
+                  onDoubleClick={() => openDetail(job)}
+                >
+                  <td>{job.id}</td>
+                  <td>{job.text_title}</td>
+                  <td><span className={`status ${job.status}`}>{job.status}</span></td>
+                  <td>{job.model_label}</td>
+                  <td>{job.prompt_version_id}</td>
+                  <td>{job.completed_batches}/{job.total_batches}</td>
+                  <td>{job.updated_at}</td>
+                  <td>
+                    <div className="row-actions" onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
+                      <button
+                        className="primary compact"
+                        disabled={!canStartJob(job)}
+                        onClick={() => start(job.id)}
+                        title="启动或恢复"
+                      >
+                        <Play size={14} />
+                        <span>启动/恢复</span>
+                      </button>
+                      <button
+                        className="compact"
+                        disabled={!canPauseJob(job)}
+                        onClick={() => pause(job.id)}
+                        title="暂停"
+                      >
+                        <Pause size={14} />
+                        <span>暂停</span>
+                      </button>
+                      <button className="danger compact" onClick={() => remove(job)} title="删除任务及产物">
+                        <Trash2 size={14} />
+                        <span>删除</span>
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {props.jobs.length === 0 && <EmptyState text="暂无任务，点击右上角新建" />}
+        </div>
+      </div>
+
+      {showCreate && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal-panel">
+            <div className="panel-heading">
+              <h2>新建任务</h2>
+              <button className="icon-button" onClick={() => setShowCreate(false)} title="关闭">
+                <X size={18} />
+              </button>
+            </div>
+            <label>
+              文本
+              <select value={textId} onChange={(event) => setTextId(event.target.value)}>
+                {props.texts.map((text) => (
+                  <option key={text.id} value={text.id}>
+                    #{text.id} {text.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Batch Prompt
+              <select value={promptId} onChange={(event) => setPromptId(event.target.value)}>
+                {batchPrompts.map((prompt) => (
+                  <option key={prompt.id} value={prompt.id}>
+                    #{prompt.id} {prompt.name} v{prompt.version} [{prompt.source}]
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              模型
+              <select value={modelRouteId} onChange={(event) => setModelRouteId(event.target.value)}>
+                <option value="1">mock-local</option>
+                {enabledModels.map((model) => (
+                  <option key={model.routeId} value={model.routeId}>
+                    {model.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              参数版本
+              <select value={parameterId} onChange={(event) => setParameterId(event.target.value)}>
+                {props.parameters.map((parameter) => (
+                  <option key={parameter.id} value={parameter.id}>
+                    #{parameter.id} {parameter.name} v{parameter.version}{parameter.is_default ? " [默认]" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="button-row">
+              <button onClick={() => setShowCreate(false)}>取消</button>
+              <button className="primary" disabled={!textId || !parameterId} onClick={createJob}>
+                <Play size={16} />
+                <span>创建任务</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {detailJob && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal-panel task-detail-modal">
+            <div className="panel-heading">
+              <h2>任务详情 #{detailJob.id}</h2>
+              <button className="icon-button" onClick={() => setDetailJobId(null)} title="关闭">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="metric-row">
+              <Metric label="文本" value={detailJob.text_title} />
+              <Metric label="状态" value={detailJob.status} />
+              <Metric label="模型" value={detailJob.model_label} />
+              <Metric label="进度" value={`${detailPercent}%`} />
+            </div>
+            <div className="progress-track">
+              <div style={{ width: `${detailPercent}%` }} />
+            </div>
+            <div className="metric-row">
+              <Metric label="总 chunks" value={detailJob.total_chunks} />
+              <Metric label="总 batches" value={detailJob.total_batches} />
+              <Metric label="已完成 chunks" value={detailJob.processed_chunks} />
+              <Metric label="已完成 batches" value={`${detailJob.completed_batches}/${detailJob.total_batches}`} />
+              <Metric label="Prompt" value={detailJob.prompt_version_id} />
+            </div>
+            {detailJob.current_error && <p className="error-text">{detailJob.current_error}</p>}
+            <div className="button-row">
+              <button className="primary" disabled={!canStartJob(detailJob)} onClick={() => start(detailJob.id)}>
+                <Play size={16} />
+                <span>启动/恢复</span>
+              </button>
+              <button disabled={!canPauseJob(detailJob)} onClick={() => pause(detailJob.id)}>
+                <Pause size={16} />
+                <span>暂停</span>
+              </button>
+            </div>
+            <h3>事件</h3>
+            <ul className="event-list task-event-list">
+              {detailProgress?.latest_events.map((event) => (
+                <li key={event.id}>
+                  <span className={event.level}>{event.level}</span>
+                  <strong>{event.message}</strong>
+                  <time>{event.created_at}</time>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function BatchSummaryView(props: {
+  texts: TextItem[];
+  jobs: Job[];
+  selectedJobId: number | null;
+  summaries: BatchSummary[];
+  selectedSummary: BatchSummary | null;
+  onSelect: (summary: BatchSummary | null) => void;
+  onSelectJob: (jobId: number | null) => void;
+  onOpenJob: (jobId: number) => void;
+}) {
+  const selectedJob = props.jobs.find((job) => job.id === props.selectedJobId) ?? null;
+  const selectedTextId = selectedJob?.text_id ?? props.texts[0]?.id ?? null;
+  const jobsForText = props.jobs.filter((job) => job.text_id === selectedTextId);
+
+  const chooseText = (textId: number) => {
+    const latestJob = props.jobs.find((job) => job.text_id === textId);
+    props.onSelectJob(latestJob?.id ?? null);
+  };
+
+  const chooseJob = (jobId: number) => {
+    props.onSelectJob(jobId);
+  };
+
+  return (
+    <section className="reader-layout">
+      <div className="panel reader-toolbar">
         <label>
           文本
-          <select value={textId} onChange={(event) => setTextId(event.target.value)}>
+          <select value={selectedTextId ?? ""} onChange={(event) => chooseText(Number(event.target.value))}>
             {props.texts.map((text) => (
               <option key={text.id} value={text.id}>
                 #{text.id} {text.title}
@@ -434,176 +779,104 @@ function JobsView(props: {
           </select>
         </label>
         <label>
-          提示词版本
-          <select value={promptId} onChange={(event) => setPromptId(event.target.value)}>
-            {props.prompts.map((prompt) => (
-              <option key={prompt.id} value={prompt.id}>
-                #{prompt.id} {prompt.name} v{prompt.version}
+          任务
+          <select value={props.selectedJobId ?? ""} onChange={(event) => chooseJob(Number(event.target.value))}>
+            {jobsForText.map((job) => (
+              <option key={job.id} value={job.id}>
+                #{job.id} {job.status} / {job.model_label}
               </option>
             ))}
           </select>
         </label>
-        <label>
-          参数版本
-          <select value={parameterId} onChange={(event) => setParameterId(event.target.value)}>
-            {props.parameters.map((parameter) => (
-              <option key={parameter.id} value={parameter.id}>
-                #{parameter.id} {parameter.name} v{parameter.version}
-              </option>
-            ))}
-          </select>
-        </label>
-        <button className="primary" disabled={!textId || !promptId || !parameterId} onClick={createJob}>
-          <Play size={16} />
-          <span>创建任务</span>
-        </button>
       </div>
 
-      <div className="panel wide">
-        <div className="panel-heading">
-          <h2>任务进度</h2>
-          <span className={`status ${props.selectedJob?.status ?? "pending"}`}>{props.selectedJob?.status ?? "未选择"}</span>
-        </div>
-        {props.selectedJob ? (
-          <>
-            <div className="metric-row">
-              <Metric label="总 chunks" value={props.selectedJob.total_chunks} />
-              <Metric label="总 batches" value={props.selectedJob.total_batches} />
-              <Metric label="已完成" value={props.selectedJob.completed_batches} />
-              <Metric label="进度" value={`${percent}%`} />
-            </div>
-            <div className="progress-track">
-              <div style={{ width: `${percent}%` }} />
-            </div>
-            <div className="button-row">
-              <button className="primary" onClick={() => start(props.selectedJob!.id)}>
-                <Play size={16} />
-                <span>启动/恢复</span>
-              </button>
-              <button onClick={() => pause(props.selectedJob!.id)}>
-                <Pause size={16} />
-                <span>暂停</span>
-              </button>
-            </div>
-            {props.selectedJob.current_error && <p className="error-text">{props.selectedJob.current_error}</p>}
-            <h3>事件</h3>
-            <ul className="event-list">
-              {props.progress?.latest_events.map((event) => (
-                <li key={event.id}>
-                  <span className={event.level}>{event.level}</span>
-                  <strong>{event.message}</strong>
-                  <time>{event.created_at}</time>
-                </li>
-              ))}
-            </ul>
-          </>
+      <div className="summary-reader">
+        {props.summaries.length === 0 ? (
+          <EmptyState text="当前文本还没有可阅读的 batch summary" />
         ) : (
-          <EmptyState text="暂无任务" />
+          props.summaries.map((summary) => (
+            <article
+              key={summary.id}
+              className="summary-card"
+              onDoubleClick={() => props.onSelect(summary)}
+              title="双击查看详情"
+            >
+              <header>
+                <span>Batch {summary.batch_index}</span>
+                <small>{formatChunkRange(summary)} · {summary.validation_status === "valid" ? "已完成" : summary.json_parse_status}</small>
+              </header>
+              <p>{formatSummary(summary.content) || "这个 batch 尚未生成 summary。"}</p>
+            </article>
+          ))
         )}
       </div>
 
-      <TablePanel title="任务列表">
-        <table>
-          <thead>
-            <tr>
-              <th>ID</th>
-              <th>文本</th>
-              <th>状态</th>
-              <th>Prompt</th>
-              <th>Param</th>
-              <th>Batch</th>
-            </tr>
-          </thead>
-          <tbody>
-            {props.jobs.map((job) => (
-              <tr
-                key={job.id}
-                className={job.id === props.selectedJobId ? "selected" : ""}
-                onClick={() => props.onSelectedJob(job.id)}
-              >
-                <td>{job.id}</td>
-                <td>{job.text_title}</td>
-                <td><span className={`status ${job.status}`}>{job.status}</span></td>
-                <td>{job.prompt_version_id}</td>
-                <td>{job.parameter_version_id}</td>
-                <td>{job.completed_batches}/{job.total_batches}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </TablePanel>
+      {props.selectedSummary && (
+        <div className="modal-backdrop" role="presentation" onDoubleClick={() => props.onSelect(null)}>
+          <div className="modal-panel batch-detail-modal" onDoubleClick={(event) => event.stopPropagation()}>
+            <div className="panel-heading">
+              <h2>Batch Summary 详情</h2>
+              <button className="icon-button" onClick={() => props.onSelect(null)} title="关闭">
+                <X size={18} />
+              </button>
+            </div>
+            <div
+              className="jump-target"
+              title="双击跳转到对应任务"
+              onDoubleClick={() => props.onOpenJob(props.selectedSummary!.job_id)}
+            >
+              任务 #{props.selectedSummary.job_id} / Batch {props.selectedSummary.batch_index}
+            </div>
+          <div className="lineage-grid">
+            <Metric label="模型" value={props.selectedSummary.model_label} />
+            <Metric label="Prompt" value={props.selectedSummary.prompt_version_id} />
+            <Metric label="Parameter" value={props.selectedSummary.parameter_version_id} />
+            <Metric label="Schema" value={props.selectedSummary.schema_version} />
+          </div>
+          <DetailBlock title="summary" value={formatSummary(props.selectedSummary.content)} />
+          <DetailBlock title="key_events" value={formatJsonField(props.selectedSummary.content.key_events)} />
+          <DetailBlock title="character_state_changes" value={formatJsonField(props.selectedSummary.content.character_state_changes)} />
+          <DetailBlock title="open_threads" value={formatJsonField(props.selectedSummary.content.open_threads)} />
+          <DetailBlock title="resolved_threads" value={formatJsonField(props.selectedSummary.content.resolved_threads)} />
+          <DetailBlock title="discarded_filler" value={formatJsonField(props.selectedSummary.content.discarded_filler)} />
+          <DetailBlock title="_llm" value={formatJsonField(props.selectedSummary.content._llm)} />
+          <pre>{JSON.stringify(props.selectedSummary.content, null, 2)}</pre>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
 
-function SummariesView(props: {
-  summaries: BatchSummary[];
-  selectedSummary: BatchSummary | null;
-  onSelect: (summary: BatchSummary) => void;
+function PromptsView({
+  prompts,
+  defaults,
+  onChanged,
+}: {
+  prompts: PromptVersion[];
+  defaults: PromptVersion[];
+  onChanged: () => Promise<void>;
 }) {
-  return (
-    <section className="split-view">
-      <TablePanel title="批次摘要">
-        <table>
-          <thead>
-            <tr>
-              <th>Batch</th>
-              <th>Chunk</th>
-              <th>校验</th>
-              <th>Tokens</th>
-            </tr>
-          </thead>
-          <tbody>
-            {props.summaries.map((summary) => (
-              <tr
-                key={summary.id}
-                className={summary.id === props.selectedSummary?.id ? "selected" : ""}
-                onClick={() => props.onSelect(summary)}
-              >
-                <td>{summary.batch_index}</td>
-                <td>{summary.chunk_start}-{summary.chunk_end}</td>
-                <td>{summary.validation_status}</td>
-                <td>{summary.total_tokens ?? "-"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </TablePanel>
-      <div className="panel detail-panel">
-        <div className="panel-heading">
-          <h2>生成物详情</h2>
-          <Braces size={18} />
-        </div>
-        {props.selectedSummary ? (
-          <>
-            <div className="lineage-grid">
-              <Metric label="Prompt" value={props.selectedSummary.prompt_version_id} />
-              <Metric label="Parameter" value={props.selectedSummary.parameter_version_id} />
-              <Metric label="Model Route" value={props.selectedSummary.model_route_id} />
-              <Metric label="Hash" value={props.selectedSummary.content_hash.slice(0, 12)} />
-            </div>
-            <pre>{JSON.stringify(props.selectedSummary.content, null, 2)}</pre>
-          </>
-        ) : (
-          <EmptyState text="选择一个摘要查看详情" />
-        )}
-      </div>
-    </section>
-  );
-}
+  const [taskKind, setTaskKind] = React.useState("batch_summary");
+  const [name, setName] = React.useState("自定义 Batch Summary Prompt");
+  const [systemPrompt, setSystemPrompt] = React.useState(fallbackBatchSystemPrompt);
+  const [userPrompt, setUserPrompt] = React.useState(fallbackBatchUserPrompt);
 
-function PromptsView({ prompts, onChanged }: { prompts: PromptVersion[]; onChanged: () => Promise<void> }) {
-  const [name, setName] = React.useState("批次摘要默认提示词");
-  const [content, setContent] = React.useState(defaultPrompt);
+  const restoreDefault = () => {
+    const prompt = defaults.find((item) => item.task_kind === taskKind);
+    setSystemPrompt(prompt?.system_prompt || fallbackBatchSystemPrompt);
+    setUserPrompt(prompt?.user_prompt || fallbackBatchUserPrompt);
+  };
 
   const create = async () => {
     await api("/api/prompts", {
       method: "POST",
       body: JSON.stringify({
         name,
-        purpose: "batch_summary",
-        content,
-        author_note: "phase-1 default",
+        purpose: taskKind,
+        task_kind: taskKind,
+        system_prompt: systemPrompt,
+        user_prompt: userPrompt,
       }),
     });
     await onChanged();
@@ -613,38 +886,62 @@ function PromptsView({ prompts, onChanged }: { prompts: PromptVersion[]; onChang
     <section className="workspace-grid">
       <div className="panel">
         <div className="panel-heading">
-          <h2>新建提示词版本</h2>
+          <h2>编辑任务 Prompt</h2>
           <FileText size={18} />
         </div>
+        <label>
+          任务
+          <select value={taskKind} onChange={(event) => setTaskKind(event.target.value)}>
+            <option value="batch_summary">batch_summary</option>
+            <option value="state_delta">state_delta</option>
+          </select>
+        </label>
         <label>
           名称
           <input value={name} onChange={(event) => setName(event.target.value)} />
         </label>
         <label>
-          内容
-          <textarea rows={12} value={content} onChange={(event) => setContent(event.target.value)} />
+          System Prompt
+          <textarea rows={10} value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} />
         </label>
-        <button className="primary" onClick={create}>
-          <FileText size={16} />
-          <span>保存版本</span>
-        </button>
+        <label>
+          User Prompt
+          <textarea rows={12} value={userPrompt} onChange={(event) => setUserPrompt(event.target.value)} />
+        </label>
+        <div className="button-row">
+          <button onClick={restoreDefault}>
+            <RefreshCw size={16} />
+            <span>恢复默认</span>
+          </button>
+          <button className="primary" onClick={create}>
+            <Save size={16} />
+            <span>保存版本</span>
+          </button>
+        </div>
       </div>
-      <TablePanel title="提示词版本">
+      <TablePanel title="Prompt 版本">
         <table>
           <thead>
             <tr>
               <th>ID</th>
               <th>名称</th>
-              <th>用途</th>
+              <th>任务</th>
+              <th>来源</th>
               <th>引用</th>
             </tr>
           </thead>
           <tbody>
             {prompts.map((prompt) => (
-              <tr key={prompt.id}>
+              <tr key={prompt.id} onClick={() => {
+                setTaskKind(prompt.task_kind);
+                setName(prompt.source === "system" ? `${prompt.name} 副本` : prompt.name);
+                setSystemPrompt(prompt.system_prompt);
+                setUserPrompt(prompt.user_prompt);
+              }}>
                 <td>{prompt.id}</td>
                 <td>{prompt.name} v{prompt.version}</td>
-                <td>{prompt.purpose}</td>
+                <td>{prompt.task_kind}</td>
+                <td><span className={`status ${prompt.source}`}>{prompt.source === "system" ? "系统默认" : "用户自定义"}</span></td>
                 <td>{prompt.artifact_count}</td>
               </tr>
             ))}
@@ -655,67 +952,540 @@ function PromptsView({ prompts, onChanged }: { prompts: PromptVersion[]; onChang
   );
 }
 
-function ParametersView({ parameters, onChanged }: { parameters: ParameterVersion[]; onChanged: () => Promise<void> }) {
-  const [name, setName] = React.useState("默认处理参数");
-  const [configText, setConfigText] = React.useState(JSON.stringify(defaultConfig, null, 2));
+function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[]; onChanged: () => Promise<void> }) {
+  const NEW_PROVIDER_VALUE = "__new_provider__";
+  const [showCreate, setShowCreate] = React.useState(false);
+  const [name, setName] = React.useState("");
+  const [baseUrl, setBaseUrl] = React.useState("https://api.openai.com/v1");
+  const [apiKey, setApiKey] = React.useState("");
+  const [modelId, setModelId] = React.useState("gpt-4.1-mini");
+  const [maxTokens, setMaxTokens] = React.useState(4096);
+  const [providerChoice, setProviderChoice] = React.useState(NEW_PROVIDER_VALUE);
+  const isCreatingProvider = providerChoice === NEW_PROVIDER_VALUE;
 
-  const create = async () => {
-    await api("/api/parameters", {
+  const createProvider = async () => {
+    await api("/api/llm-providers", {
       method: "POST",
       body: JSON.stringify({
         name,
-        config: JSON.parse(configText),
-        notes: "phase-1 default",
+        base_url: baseUrl,
+        api_key: apiKey,
+        enabled: true,
+        models: [{ model_id: modelId, max_tokens: maxTokens, enabled: true }],
+      }),
+    });
+    setName("");
+    setApiKey("");
+    setShowCreate(false);
+    await onChanged();
+  };
+
+  const updateProvider = async (provider: LlmProviderConfig, enabled = provider.enabled) => {
+    await api(`/api/llm-providers/${provider.id}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        name: provider.name,
+        base_url: provider.base_url,
+        enabled,
       }),
     });
     await onChanged();
   };
 
+  const addModel = async () => {
+    if (isCreatingProvider) {
+      await createProvider();
+      return;
+    }
+    await api(`/api/llm-providers/${providerChoice}/models`, {
+      method: "POST",
+      body: JSON.stringify({ model_id: modelId, max_tokens: maxTokens, enabled: true }),
+    });
+    setShowCreate(false);
+    await onChanged();
+  };
+
+  const toggleModel = async (model: LlmModelConfig) => {
+    await api(`/api/llm-models/${model.id}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        model_id: model.model_id,
+        max_tokens: model.max_tokens,
+        enabled: !model.enabled,
+      }),
+    });
+    await onChanged();
+  };
+
+  const setDefaultModel = async (model: LlmModelConfig, taskKind: "batch_summary" | "state_delta") => {
+    await api(`/api/llm-models/${model.id}/default`, {
+      method: "POST",
+      body: JSON.stringify({ task_kind: taskKind }),
+    });
+    await onChanged();
+  };
+
+  const removeModel = async (model: LlmModelConfig) => {
+    const ok = window.confirm(`删除模型 ${model.model_id}？历史任务记录会保留，但这个模型配置会从列表中移除。`);
+    if (!ok) return;
+    await api(`/api/llm-models/${model.id}`, { method: "DELETE" });
+    await onChanged();
+  };
+
+  const removeProvider = async (provider: LlmProviderConfig) => {
+    const ok = window.confirm(`删除厂商 ${provider.name}？该厂商下的模型配置会一起删除，历史任务和输入文件不会删除。`);
+    if (!ok) return;
+    await api(`/api/llm-providers/${provider.id}`, { method: "DELETE" });
+    if (providerChoice === String(provider.id)) {
+      setProviderChoice(NEW_PROVIDER_VALUE);
+    }
+    await onChanged();
+  };
+
   return (
-    <section className="workspace-grid">
-      <div className="panel">
+    <section className="task-page">
+      <div className="panel task-list-panel">
         <div className="panel-heading">
-          <h2>新建参数版本</h2>
-          <Settings2 size={18} />
+          <h2>模型配置</h2>
+          <button className="primary" onClick={() => setShowCreate(true)}>
+            <Plus size={16} />
+            <span>新建</span>
+          </button>
         </div>
-        <label>
-          名称
-          <input value={name} onChange={(event) => setName(event.target.value)} />
-        </label>
-        <label>
-          JSON
-          <textarea rows={16} className="mono-input" value={configText} onChange={(event) => setConfigText(event.target.value)} />
-        </label>
-        <button className="primary" onClick={create}>
-          <Settings2 size={16} />
-          <span>保存版本</span>
-        </button>
+        <table>
+          <thead>
+            <tr>
+              <th>厂商</th>
+              <th>Base URL</th>
+              <th>Key</th>
+              <th>模型</th>
+              <th>Route</th>
+              <th>状态</th>
+              <th>默认</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {providers.flatMap((provider) =>
+              provider.models.length === 0
+                ? [(
+                    <tr key={`provider-${provider.id}`}>
+                      <td>{provider.name}</td>
+                      <td>{provider.base_url}</td>
+                      <td>{provider.api_key_set ? "已设置" : "未设置"}</td>
+                      <td>-</td>
+                      <td>-</td>
+                      <td><span className={`status ${provider.enabled ? "running" : "paused"}`}>厂商{provider.enabled ? "启用" : "禁用"}</span></td>
+                      <td>-</td>
+                      <td>
+                        <div className="button-row">
+                          <button className="compact" onClick={() => updateProvider(provider, !provider.enabled)}>
+                            {provider.enabled ? "禁用厂商" : "启用厂商"}
+                          </button>
+                          <button className="danger compact" onClick={() => removeProvider(provider)}>
+                            <Trash2 size={14} />
+                            <span>删除厂商</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  )]
+                : provider.models.map((model) => (
+                    <tr key={model.id}>
+                      <td>{provider.name}</td>
+                      <td>{provider.base_url}</td>
+                      <td>{provider.api_key_set ? "已设置" : "未设置"}</td>
+                      <td>{model.model_id} / {model.max_tokens}</td>
+                      <td>{model.route_label ?? "-"}</td>
+                      <td>
+                        <div className="status-stack">
+                          <span className={`status ${provider.enabled ? "running" : "paused"}`}>厂商{provider.enabled ? "启用" : "禁用"}</span>
+                          <span className={`status ${model.enabled ? "running" : "paused"}`}>模型{model.enabled ? "启用" : "禁用"}</span>
+                        </div>
+                      </td>
+                      <td>
+                        <div className="status-stack">
+                          {model.default_batch_summary && <span className="status completed">摘要默认</span>}
+                          {model.default_state_delta && <span className="status completed">状态默认</span>}
+                          {!model.default_batch_summary && !model.default_state_delta && "-"}
+                        </div>
+                      </td>
+                      <td>
+                        <div className="button-row">
+                          <button className="compact" onClick={() => updateProvider(provider, !provider.enabled)}>
+                            {provider.enabled ? "禁用厂商" : "启用厂商"}
+                          </button>
+                          <button className="compact" onClick={() => toggleModel(model)}>
+                            {model.enabled ? "禁用模型" : "启用模型"}
+                          </button>
+                          <button
+                            className="compact"
+                            disabled={!provider.enabled || !model.enabled || model.default_batch_summary}
+                            onClick={() => setDefaultModel(model, "batch_summary")}
+                          >
+                            设为摘要默认
+                          </button>
+                          <button
+                            className="compact"
+                            disabled={!provider.enabled || !model.enabled || model.default_state_delta}
+                            onClick={() => setDefaultModel(model, "state_delta")}
+                          >
+                            设为状态默认
+                          </button>
+                          <button className="danger compact" onClick={() => removeModel(model)}>
+                            <Trash2 size={14} />
+                            <span>删除模型</span>
+                          </button>
+                          <button className="danger compact" onClick={() => removeProvider(provider)}>
+                            <Trash2 size={14} />
+                            <span>删除厂商</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  )),
+            )}
+          </tbody>
+        </table>
       </div>
-      <TablePanel title="参数版本">
+
+      {showCreate && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal-panel">
+            <div className="panel-heading">
+              <h2>新增模型</h2>
+              <button className="icon-button" onClick={() => setShowCreate(false)} title="关闭">
+                <X size={18} />
+              </button>
+            </div>
+            <label>
+              厂商
+              <select value={providerChoice} onChange={(event) => setProviderChoice(event.target.value)}>
+                <option value={NEW_PROVIDER_VALUE}>新建厂商</option>
+                {providers.map((provider) => (
+                  <option key={provider.id} value={provider.id}>
+                    {provider.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {isCreatingProvider && (
+              <>
+                <label>
+                  厂商名称
+                  <input value={name} onChange={(event) => setName(event.target.value)} placeholder="OpenAI / OpenRouter / Local Proxy" />
+                </label>
+                <label>
+                  Base URL
+                  <input value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} />
+                </label>
+                <label>
+                  API Key
+                  <input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} />
+                </label>
+              </>
+            )}
+            <label>
+              模型 ID
+              <input value={modelId} onChange={(event) => setModelId(event.target.value)} />
+            </label>
+            <label>
+              Max Tokens
+              <input type="number" min={1} value={maxTokens} onChange={(event) => setMaxTokens(Number(event.target.value))} />
+            </label>
+            <div className="button-row">
+              <button onClick={() => setShowCreate(false)}>取消</button>
+              <button
+                className="primary"
+                disabled={!modelId || (isCreatingProvider && (!name || !baseUrl || !apiKey))}
+                onClick={addModel}
+              >
+                <Save size={16} />
+                <span>{isCreatingProvider ? "保存厂商和模型" : "添加模型"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function ParametersView({ parameters, onChanged }: { parameters: ParameterVersion[]; onChanged: () => Promise<void> }) {
+  const [showCreate, setShowCreate] = React.useState(false);
+  const [name, setName] = React.useState("默认处理参数");
+  const [config, setConfig] = React.useState<ParameterConfig>(defaultConfig);
+  const [editingId, setEditingId] = React.useState<number | null>(null);
+  const [editingName, setEditingName] = React.useState("");
+
+  const patchConfig = (patch: Partial<ParameterConfig>) => setConfig((current) => ({ ...current, ...patch }));
+
+  const patchNested = <K extends keyof ParameterConfig>(key: K, value: Partial<ParameterConfig[K]>) => {
+    setConfig((current) => ({
+      ...current,
+      [key]: { ...(current[key] as object), ...value },
+    }));
+  };
+
+  const resetCreateForm = () => {
+    setName("默认处理参数");
+    setConfig(defaultConfig);
+  };
+
+  const create = async () => {
+    const normalizedConfig = {
+      ...config,
+      chapter_rules: {
+        ...config.chapter_rules,
+        patterns: config.chapter_rules.patterns.map((pattern) => pattern.trim()).filter(Boolean),
+      },
+    };
+    await api("/api/parameters", {
+      method: "POST",
+      body: JSON.stringify({ name, config: normalizedConfig, notes: "created from parameter form" }),
+    });
+    setShowCreate(false);
+    resetCreateForm();
+    await onChanged();
+  };
+
+  const startRename = (parameter: ParameterVersion) => {
+    setEditingId(parameter.id);
+    setEditingName(parameter.name);
+  };
+
+  const saveRename = async (parameter: ParameterVersion) => {
+    await api(`/api/parameters/${parameter.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ name: editingName }),
+    });
+    setEditingId(null);
+    await onChanged();
+  };
+
+  const setDefault = async (parameter: ParameterVersion) => {
+    await api(`/api/parameters/${parameter.id}/default`, { method: "POST" });
+    await onChanged();
+  };
+
+  const updateChapterPattern = (index: number, value: string) => {
+    patchNested("chapter_rules", {
+      patterns: config.chapter_rules.patterns.map((pattern, currentIndex) =>
+        currentIndex === index ? value : pattern,
+      ),
+    });
+  };
+
+  const addChapterPattern = () => {
+    patchNested("chapter_rules", { patterns: [...config.chapter_rules.patterns, ""] });
+  };
+
+  const removeChapterPattern = (index: number) => {
+    patchNested("chapter_rules", {
+      patterns: config.chapter_rules.patterns.filter((_, currentIndex) => currentIndex !== index),
+    });
+  };
+
+  return (
+    <section className="task-page">
+      <div className="panel task-list-panel">
+        <div className="panel-heading">
+          <h2>参数版本</h2>
+          <button className="primary" onClick={() => setShowCreate(true)}>
+            <Plus size={16} />
+            <span>新建</span>
+          </button>
+        </div>
         <table>
           <thead>
             <tr>
               <th>ID</th>
               <th>名称</th>
+              <th>默认</th>
               <th>Chunk</th>
               <th>Batch</th>
               <th>引用</th>
+              <th>操作</th>
             </tr>
           </thead>
           <tbody>
             {parameters.map((parameter) => (
               <tr key={parameter.id}>
                 <td>{parameter.id}</td>
-                <td>{parameter.name} v{parameter.version}</td>
+                <td>
+                  {editingId === parameter.id ? (
+                    <input value={editingName} onChange={(event) => setEditingName(event.target.value)} />
+                  ) : (
+                    `${parameter.name} v${parameter.version}`
+                  )}
+                </td>
+                <td>{parameter.is_default ? <span className="status completed">默认</span> : "-"}</td>
                 <td>{parameter.config.chunk_target_chars}</td>
                 <td>{parameter.config.batch_size}</td>
                 <td>{parameter.artifact_count}</td>
+                <td>
+                  <div className="button-row">
+                    {editingId === parameter.id ? (
+                      <>
+                        <button className="primary compact" disabled={!editingName.trim()} onClick={() => saveRename(parameter)}>
+                          <Save size={14} />
+                          <span>保存</span>
+                        </button>
+                        <button className="compact" onClick={() => setEditingId(null)}>取消</button>
+                      </>
+                    ) : (
+                      <button className="compact" onClick={() => startRename(parameter)}>改名称</button>
+                    )}
+                    <button className="compact" disabled={parameter.is_default} onClick={() => setDefault(parameter)}>
+                      设为默认
+                    </button>
+                  </div>
+                </td>
               </tr>
             ))}
           </tbody>
         </table>
-      </TablePanel>
+      </div>
+
+      {showCreate && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal-panel task-detail-modal">
+            <div className="panel-heading">
+              <h2>新建参数版本</h2>
+              <button className="icon-button" onClick={() => setShowCreate(false)} title="关闭">
+                <X size={18} />
+              </button>
+            </div>
+            <label>
+              名称
+              <input value={name} onChange={(event) => setName(event.target.value)} />
+            </label>
+
+            <div className="config-section">
+              <h3>切块</h3>
+              <div className="form-grid">
+                <NumberField label="Schema 版本" value={config.schema_version} onChange={(value) => patchConfig({ schema_version: value })} />
+                <NumberField label="单 chunk 目标字数" value={config.chunk_target_chars} onChange={(value) => patchConfig({ chunk_target_chars: value })} />
+                <NumberField label="Chunk overlap 字数" value={config.chunk_overlap_chars} onChange={(value) => patchConfig({ chunk_overlap_chars: value })} />
+                <NumberField label="每批 chunk 数" value={config.batch_size} onChange={(value) => patchConfig({ batch_size: value })} />
+                <NumberField label="Batch overlap 字数" value={config.batch_overlap_chars} onChange={(value) => patchConfig({ batch_overlap_chars: value })} />
+              </div>
+            </div>
+
+            <div className="config-section">
+              <h3>Story State</h3>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={config.enable_story_state}
+                  onChange={(event) => patchConfig({ enable_story_state: event.target.checked })}
+                />
+                启用全局 Story State
+              </label>
+              <NumberField label="每多少个 batch 合并一次 state delta" value={config.state_delta_batch_size} onChange={(value) => patchConfig({ state_delta_batch_size: value })} />
+            </div>
+
+            <div className="config-section">
+              <h3>并发与限流</h3>
+              <div className="form-grid">
+                <NumberField label="批次摘要并发数" value={config.concurrency} onChange={(value) => patchConfig({ concurrency: value })} />
+                <NumberField label="每分钟请求数" value={config.rate_limit.requests_per_minute} onChange={(value) => patchNested("rate_limit", { requests_per_minute: value })} />
+              </div>
+              <label className="checkbox-row">
+                <input type="checkbox" checked={config.rate_limit.enabled} onChange={(event) => patchNested("rate_limit", { enabled: event.target.checked })} />
+                启用全局限流
+              </label>
+            </div>
+
+            <div className="config-section">
+              <h3>重试与校验</h3>
+              <div className="form-grid">
+                <NumberField label="请求最大重试" value={config.retry.max_request_retries} onChange={(value) => patchNested("retry", { max_request_retries: value })} />
+                <NumberField label="JSON 解析重试" value={config.retry.max_json_retries} onChange={(value) => patchNested("retry", { max_json_retries: value })} />
+                <NumberField label="初始退避毫秒" value={config.retry.initial_backoff_ms} onChange={(value) => patchNested("retry", { initial_backoff_ms: value })} />
+              </div>
+              <label className="checkbox-row">
+                <input type="checkbox" checked={config.validation.require_json} onChange={(event) => patchNested("validation", { require_json: event.target.checked })} />
+                要求合法 JSON
+              </label>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={config.validation.require_simplified_chinese_values}
+                  onChange={(event) => patchNested("validation", { require_simplified_chinese_values: event.target.checked })}
+                />
+                字符串值要求简体中文
+              </label>
+            </div>
+
+            <div className="config-section">
+              <h3>章节识别</h3>
+              <label className="checkbox-row">
+                <input type="checkbox" checked={config.chapter_rules.enabled} onChange={(event) => patchNested("chapter_rules", { enabled: event.target.checked })} />
+                启用章节识别
+              </label>
+              <div className="pattern-list">
+                {config.chapter_rules.patterns.map((pattern, index) => (
+                  <div className="pattern-row" key={index}>
+                    <input value={pattern} aria-label={`章节正则 ${index + 1}`} onChange={(event) => updateChapterPattern(index, event.target.value)} />
+                    <button className="danger compact" onClick={() => removeChapterPattern(index)}>
+                      <Trash2 size={14} />
+                      <span>删除</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <button className="compact" onClick={addChapterPattern}>
+                <Plus size={14} />
+                <span>新增正则</span>
+              </button>
+            </div>
+
+            <div className="config-section">
+              <h3>输出</h3>
+              <label>
+                输出格式
+                <select value={config.output_format} onChange={(event) => patchConfig({ output_format: event.target.value })}>
+                  <option value="json">JSON</option>
+                  <option value="markdown">Markdown</option>
+                  <option value="json+markdown">JSON + Markdown</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="button-row">
+              <button onClick={() => setShowCreate(false)}>取消</button>
+              <button className="primary" disabled={!name.trim()} onClick={create}>
+                <Settings2 size={16} />
+                <span>保存版本</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
+  );
+}
+
+function NumberField({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  onChange: (value: number) => void;
+}) {
+  return (
+    <label>
+      {label}
+      <input
+        type="number"
+        min={0}
+        value={value}
+        onChange={(event) => onChange(Number(event.target.value))}
+      />
+    </label>
   );
 }
 
@@ -742,7 +1512,11 @@ function ExportsView({ jobs, selectedJobId }: { jobs: Job[]; selectedJobId: numb
             <Braces size={16} />
             <span>生成 JSON</span>
           </button>
-          <a className="button-link" aria-disabled={!jobId} href={jobId ? `/api/jobs/${jobId}/export/markdown` : undefined}>
+          <a
+            className="button-link"
+            aria-disabled={!jobId}
+            href={jobId ? apiUrl(`/api/jobs/${jobId}/export/markdown`) : undefined}
+          >
             <Download size={16} />
             <span>下载 Markdown</span>
           </a>
@@ -775,8 +1549,44 @@ function Metric({ label, value }: { label: string; value: React.ReactNode }) {
   );
 }
 
+function canStartJob(job: Job) {
+  return ["pending", "paused", "failed"].includes(job.status);
+}
+
+function canPauseJob(job: Job) {
+  return job.status === "running";
+}
+
+function DetailBlock({ title, value }: { title: string; value: string }) {
+  return (
+    <section className="detail-block">
+      <h3>{title}</h3>
+      <p>{value || "-"}</p>
+    </section>
+  );
+}
+
 function EmptyState({ text }: { text: string }) {
   return <div className="empty-state">{text}</div>;
+}
+
+function formatChunkRange(summary: BatchSummary) {
+  const range = summary.content.chunk_range as { start?: number; end?: number } | undefined;
+  return `${range?.start ?? summary.chunk_start}-${range?.end ?? summary.chunk_end}`;
+}
+
+function formatChapters(content: Record<string, unknown>) {
+  return formatJsonField(content.chapters);
+}
+
+function formatSummary(content: Record<string, unknown>) {
+  return String(content.summary ?? content.narrative_summary ?? "");
+}
+
+function formatJsonField(value: unknown) {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value;
+  return JSON.stringify(value, null, 2);
 }
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
@@ -784,12 +1594,19 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   if (init?.body && !(init.body instanceof FormData)) {
     headers.set("Content-Type", "application/json");
   }
-  const response = await fetch(path, { ...init, headers });
+  const response = await fetch(apiUrl(path), { ...init, headers });
   if (!response.ok) {
     const text = await response.text();
     throw new Error(text || `${response.status} ${response.statusText}`);
   }
   return response.json();
+}
+
+function apiUrl(path: string) {
+  if (/^https?:\/\//.test(path)) {
+    return path;
+  }
+  return `${API_BASE_URL}${path}`;
 }
 
 ReactDOM.createRoot(document.getElementById("root")!).render(

@@ -9,7 +9,8 @@ mod routes;
 use std::{net::SocketAddr, str::FromStr, sync::Arc};
 
 use anyhow::Context;
-use llm::MockLlmProvider;
+use axum::extract::DefaultBodyLimit;
+use llm::RoutedLlmProvider;
 use routes::AppState;
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -42,11 +43,12 @@ async fn main() -> anyhow::Result<()> {
     db::init_db(&pool).await.context("initialize database")?;
 
     let state = AppState {
+        llm: Arc::new(RoutedLlmProvider::new(pool.clone())),
         pool,
-        llm: Arc::new(MockLlmProvider::default()),
     };
 
     let app = routes::router(state)
+        .layer(DefaultBodyLimit::max(200 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http());
 

@@ -40,7 +40,7 @@ async fn run_job_inner(state: &AppState, job_id: i64) -> anyhow::Result<()> {
     let job = sqlx::query(
         r#"
         SELECT j.text_id, j.prompt_version_id, j.parameter_version_id, j.model_route_id,
-               t.content, p.content AS prompt_content, pv.config_json
+               t.content, p.content AS prompt_content, p.system_prompt, p.user_prompt, pv.config_json
         FROM jobs j
         JOIN texts t ON t.id = j.text_id
         JOIN prompt_versions p ON p.id = j.prompt_version_id
@@ -59,6 +59,12 @@ async fn run_job_inner(state: &AppState, job_id: i64) -> anyhow::Result<()> {
     let model_route_id: i64 = job.get("model_route_id");
     let content: String = job.get("content");
     let prompt_content: String = job.get("prompt_content");
+    let system_prompt: String = non_empty_or_default(
+        job.get("system_prompt"),
+        default_batch_summary_system_prompt(),
+    );
+    let user_prompt: String =
+        non_empty_or_default(job.get("user_prompt"), default_batch_summary_user_prompt());
     let config: ParameterConfig = serde_json::from_str(&job.get::<String, _>("config_json"))
         .context("parameter config is invalid JSON")?;
 
@@ -105,6 +111,7 @@ async fn run_job_inner(state: &AppState, job_id: i64) -> anyhow::Result<()> {
 
         let batch_index = batch_index as i64;
         if batch_exists(&state.pool, job_id, batch_index).await? {
+            update_progress(&state.pool, job_id).await?;
             continue;
         }
 
@@ -118,6 +125,8 @@ async fn run_job_inner(state: &AppState, job_id: i64) -> anyhow::Result<()> {
             batch_index,
             config.schema_version,
             &prompt_content,
+            &system_prompt,
+            &user_prompt,
             batch_chunks,
         )
         .await?;
@@ -152,6 +161,7 @@ async fn ensure_chunks(
         content,
         config.chunk_target_chars,
         config.chunk_overlap_chars,
+        Some(&config.chapter_rules),
     );
     let mut tx = pool.begin().await?;
     for chunk in chunks {
@@ -220,6 +230,8 @@ async fn process_batch(
     batch_index: i64,
     schema_version: i64,
     prompt: &str,
+    system_prompt: &str,
+    user_prompt: &str,
     chunks: Vec<NewChunk>,
 ) -> anyhow::Result<()> {
     let first_chunk = chunks.first().context("empty batch")?.chunk_index;
@@ -249,9 +261,15 @@ async fn process_batch(
         .llm
         .summarize_batch(LlmBatchRequest {
             job_id,
+            model_route_id,
             batch_index,
             schema_version,
-            prompt: prompt.to_string(),
+            system_prompt: system_prompt.to_string(),
+            user_prompt: if user_prompt.trim().is_empty() {
+                prompt.to_string()
+            } else {
+                user_prompt.to_string()
+            },
             chunks,
         })
         .await;
@@ -268,7 +286,7 @@ async fn process_batch(
             let content_hash = content_hash(&content_json);
             let total_tokens = response.prompt_tokens + response.completion_tokens;
             let mut tx = state.pool.begin().await?;
-            let summary_id = sqlx::query(
+            let summary_id: i64 = sqlx::query_scalar(
                 r#"
                 INSERT INTO batch_summaries
                     (job_id, text_id, batch_index, chunk_start, chunk_end, prompt_version_id,
@@ -276,6 +294,27 @@ async fn process_batch(
                      request_ended_at, duration_ms, prompt_tokens, completion_tokens, total_tokens,
                      json_parse_status, validation_status, cached, content_hash, content_json, error)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'parsed', ?, 0, ?, ?, NULL)
+                ON CONFLICT(job_id, batch_index) DO UPDATE SET
+                    text_id = excluded.text_id,
+                    chunk_start = excluded.chunk_start,
+                    chunk_end = excluded.chunk_end,
+                    prompt_version_id = excluded.prompt_version_id,
+                    parameter_version_id = excluded.parameter_version_id,
+                    schema_version = excluded.schema_version,
+                    model_route_id = excluded.model_route_id,
+                    request_started_at = excluded.request_started_at,
+                    request_ended_at = excluded.request_ended_at,
+                    duration_ms = excluded.duration_ms,
+                    prompt_tokens = excluded.prompt_tokens,
+                    completion_tokens = excluded.completion_tokens,
+                    total_tokens = excluded.total_tokens,
+                    json_parse_status = excluded.json_parse_status,
+                    validation_status = excluded.validation_status,
+                    cached = excluded.cached,
+                    content_hash = excluded.content_hash,
+                    content_json = excluded.content_json,
+                    error = NULL
+                RETURNING id
                 "#,
             )
             .bind(job_id)
@@ -296,9 +335,15 @@ async fn process_batch(
             .bind(&validation_status)
             .bind(&content_hash)
             .bind(&content_json)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "DELETE FROM artifacts WHERE source_table = 'batch_summaries' AND source_id = ?",
+            )
+            .bind(summary_id)
             .execute(&mut *tx)
-            .await?
-            .last_insert_rowid();
+            .await?;
 
             sqlx::query(
                 r#"
@@ -385,7 +430,7 @@ async fn update_progress(pool: &SqlitePool, job_id: i64) -> anyhow::Result<()> {
 
 async fn batch_exists(pool: &SqlitePool, job_id: i64, batch_index: i64) -> anyhow::Result<bool> {
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM batch_summaries WHERE job_id = ? AND batch_index = ? AND validation_status = 'valid'",
+        "SELECT COUNT(*) FROM batch_summaries WHERE job_id = ? AND batch_index = ?",
     )
     .bind(job_id)
     .bind(batch_index)
@@ -395,17 +440,17 @@ async fn batch_exists(pool: &SqlitePool, job_id: i64, batch_index: i64) -> anyho
 }
 
 async fn count_completed_batches(pool: &SqlitePool, job_id: i64) -> anyhow::Result<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT COUNT(*) FROM batch_summaries WHERE job_id = ? AND validation_status = 'valid'",
+    Ok(
+        sqlx::query_scalar("SELECT COUNT(*) FROM batch_summaries WHERE job_id = ?")
+            .bind(job_id)
+            .fetch_one(pool)
+            .await?,
     )
-    .bind(job_id)
-    .fetch_one(pool)
-    .await?)
 }
 
 async fn completed_processed_chunks(pool: &SqlitePool, job_id: i64) -> anyhow::Result<i64> {
     let value: Option<i64> = sqlx::query_scalar(
-        "SELECT SUM(chunk_end - chunk_start + 1) FROM batch_summaries WHERE job_id = ? AND validation_status = 'valid'",
+        "SELECT SUM(chunk_end - chunk_start + 1) FROM batch_summaries WHERE job_id = ?",
     )
     .bind(job_id)
     .fetch_one(pool)
@@ -442,4 +487,20 @@ fn content_hash(content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+fn non_empty_or_default(value: String, fallback: &str) -> String {
+    if value.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        value
+    }
+}
+
+fn default_batch_summary_system_prompt() -> &'static str {
+    "你是中文长篇网文剧情压缩助手。目标是降维压缩，而不是结构化扩写。只保留会影响后续剧情理解的信息。不编造原文没有的信息。输出必须是合法 JSON object。"
+}
+
+fn default_batch_summary_user_prompt() -> &'static str {
+    "请输出 JSON 对象，至少包含 summary、key_events、character_state_changes、open_threads、resolved_threads、discarded_filler。"
 }

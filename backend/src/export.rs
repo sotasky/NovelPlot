@@ -92,8 +92,9 @@ pub async fn export_job_markdown(pool: &SqlitePool, job_id: i64) -> anyhow::Resu
                 summary["validation_status"].as_str().unwrap_or("")
             ));
             out.push_str(
-                summary["content"]["narrative_summary"]
+                summary["content"]["summary"]
                     .as_str()
+                    .or_else(|| summary["content"]["narrative_summary"].as_str())
                     .unwrap_or(""),
             );
             out.push_str("\n\n");
@@ -109,9 +110,11 @@ async fn load_batch_summaries(
 ) -> anyhow::Result<Vec<BatchSummaryView>> {
     let rows = sqlx::query(
         r#"
-        SELECT * FROM batch_summaries
-        WHERE job_id = ?
-        ORDER BY batch_index
+        SELECT b.*, COALESCE(r.logical_name, 'route#' || b.model_route_id) AS model_label
+        FROM batch_summaries b
+        LEFT JOIN model_routes r ON r.id = b.model_route_id
+        WHERE b.job_id = ?
+        ORDER BY b.batch_index
         "#,
     )
     .bind(job_id)
@@ -132,6 +135,7 @@ async fn load_batch_summaries(
                 parameter_version_id: row.get("parameter_version_id"),
                 schema_version: row.get("schema_version"),
                 model_route_id: row.get("model_route_id"),
+                model_label: row.get("model_label"),
                 request_started_at: row.get("request_started_at"),
                 request_ended_at: row.get("request_ended_at"),
                 duration_ms: row.get("duration_ms"),

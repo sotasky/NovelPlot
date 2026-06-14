@@ -4,7 +4,7 @@ use axum::{
     extract::{Multipart, Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde_json::{json, Value};
@@ -16,9 +16,11 @@ use crate::{
     jobs::{insert_event, run_job},
     llm::LlmProvider,
     models::{
-        ArtifactView, BatchSummaryView, CreateJobRequest, CreateParameterRequest,
-        CreatePromptRequest, JobEventView, JobProgress, JobView, PageQuery, ParameterVersionView,
-        PromptVersionView, TextDetail, TextListItem,
+        ArtifactView, BatchSummaryView, CopyDefaultPromptRequest, CreateJobRequest,
+        CreateModelRequest, CreateParameterRequest, CreatePromptRequest, CreateProviderRequest,
+        JobEventView, JobProgress, JobView, LlmModelView, LlmProviderView, PageQuery,
+        ParameterVersionView, PromptVersionView, SetDefaultModelRequest, TextDetail, TextListItem,
+        UpdateModelRequest, UpdateParameterRequest, UpdateProviderRequest,
     },
 };
 
@@ -57,14 +59,31 @@ pub fn router(state: AppState) -> Router {
         .route("/api/texts", get(list_texts).post(upload_text))
         .route("/api/texts/:id", get(get_text))
         .route("/api/prompts", get(list_prompts).post(create_prompt))
+        .route("/api/prompt-defaults", get(list_prompt_defaults))
         .route("/api/prompts/:id", get(get_prompt))
+        .route("/api/prompts/from-default", post(copy_default_prompt))
+        .route(
+            "/api/llm-providers",
+            get(list_llm_providers).post(create_llm_provider),
+        )
+        .route(
+            "/api/llm-providers/:id",
+            put(update_llm_provider).delete(delete_llm_provider),
+        )
+        .route("/api/llm-providers/:id/models", post(create_llm_model))
+        .route(
+            "/api/llm-models/:id",
+            put(update_llm_model).delete(delete_llm_model),
+        )
+        .route("/api/llm-models/:id/default", post(set_default_llm_model))
         .route(
             "/api/parameters",
             get(list_parameters).post(create_parameter),
         )
-        .route("/api/parameters/:id", get(get_parameter))
+        .route("/api/parameters/:id", get(get_parameter).put(update_parameter))
+        .route("/api/parameters/:id/default", post(set_default_parameter))
         .route("/api/jobs", get(list_jobs).post(create_job))
-        .route("/api/jobs/:id", get(get_job))
+        .route("/api/jobs/:id", get(get_job).delete(delete_job))
         .route("/api/jobs/:id/start", post(start_job))
         .route("/api/jobs/:id/resume", post(start_job))
         .route("/api/jobs/:id/pause", post(pause_job))
@@ -236,11 +255,293 @@ async fn get_text(
     }))
 }
 
+async fn list_llm_providers(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<LlmProviderView>>, ApiError> {
+    let provider_rows = sqlx::query(
+        r#"
+        SELECT id, name, base_url, api_key, enabled, created_at, updated_at
+        FROM llm_providers
+        ORDER BY id DESC
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut providers = Vec::new();
+    for row in provider_rows {
+        let provider_id: i64 = row.get("id");
+        let model_rows = sqlx::query(
+            r#"
+            SELECT m.id, m.provider_id, m.model_id, m.max_tokens, m.enabled,
+                   m.default_batch_summary, m.default_state_delta, m.model_route_id,
+                   m.created_at, m.updated_at, r.logical_name AS route_label
+            FROM llm_models m
+            LEFT JOIN model_routes r ON r.id = m.model_route_id
+            WHERE m.provider_id = ?
+            ORDER BY m.id
+            "#,
+        )
+        .bind(provider_id)
+        .fetch_all(&state.pool)
+        .await?;
+        providers.push(LlmProviderView {
+            id: provider_id,
+            name: row.get("name"),
+            base_url: row.get("base_url"),
+            api_key_set: !row.get::<String, _>("api_key").is_empty(),
+            enabled: row.get::<i64, _>("enabled") != 0,
+            created_at: row.get("created_at"),
+            updated_at: row.get("updated_at"),
+            models: model_rows.into_iter().map(model_from_row).collect(),
+        });
+    }
+    Ok(Json(providers))
+}
+
+async fn create_llm_provider(
+    State(state): State<AppState>,
+    Json(input): Json<CreateProviderRequest>,
+) -> Result<Json<Value>, ApiError> {
+    validate_provider_input(&input.name, &input.base_url, Some(&input.api_key))?;
+    let mut tx = state.pool.begin().await?;
+    let provider_id = sqlx::query(
+        r#"
+        INSERT INTO llm_providers (name, base_url, api_key, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, datetime('now'), datetime('now'))
+        "#,
+    )
+    .bind(input.name.trim())
+    .bind(input.base_url.trim())
+    .bind(&input.api_key)
+    .bind(bool_to_i64(input.enabled.unwrap_or(true)))
+    .execute(&mut *tx)
+    .await?
+    .last_insert_rowid();
+
+    for model in input.models.unwrap_or_default() {
+        insert_llm_model(
+            &mut tx,
+            provider_id,
+            input.name.trim(),
+            input.base_url.trim(),
+            &input.api_key,
+            model,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({ "id": provider_id })))
+}
+
+async fn update_llm_provider(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<UpdateProviderRequest>,
+) -> Result<Json<Value>, ApiError> {
+    validate_provider_input(&input.name, &input.base_url, input.api_key.as_deref())?;
+    let current_key: String = sqlx::query_scalar("SELECT api_key FROM llm_providers WHERE id = ?")
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await?;
+    let next_key = input
+        .api_key
+        .filter(|key| !key.trim().is_empty())
+        .unwrap_or(current_key);
+    sqlx::query(
+        r#"
+        UPDATE llm_providers
+        SET name = ?, base_url = ?, api_key = ?, enabled = ?, updated_at = datetime('now')
+        WHERE id = ?
+        "#,
+    )
+    .bind(input.name.trim())
+    .bind(input.base_url.trim())
+    .bind(next_key)
+    .bind(bool_to_i64(input.enabled))
+    .bind(id)
+    .execute(&state.pool)
+    .await?;
+    refresh_provider_model_routes(&state.pool, id).await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn delete_llm_provider(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let route_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT model_route_id FROM llm_models WHERE provider_id = ? AND model_route_id IS NOT NULL")
+            .bind(id)
+            .fetch_all(&state.pool)
+            .await?;
+    sqlx::query("DELETE FROM llm_providers WHERE id = ?")
+        .bind(id)
+        .execute(&state.pool)
+        .await?;
+    for route_id in route_ids {
+        delete_or_sanitize_route(&state.pool, route_id).await?;
+    }
+    Ok(Json(json!({ "id": id, "deleted": true })))
+}
+
+async fn create_llm_model(
+    State(state): State<AppState>,
+    Path(provider_id): Path<i64>,
+    Json(input): Json<CreateModelRequest>,
+) -> Result<Json<Value>, ApiError> {
+    validate_model_input(&input.model_id, input.max_tokens)?;
+    let provider = sqlx::query("SELECT name, base_url, api_key FROM llm_providers WHERE id = ?")
+        .bind(provider_id)
+        .fetch_one(&state.pool)
+        .await?;
+    let mut tx = state.pool.begin().await?;
+    let id = insert_llm_model(
+        &mut tx,
+        provider_id,
+        &provider.get::<String, _>("name"),
+        &provider.get::<String, _>("base_url"),
+        &provider.get::<String, _>("api_key"),
+        input,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn update_llm_model(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<UpdateModelRequest>,
+) -> Result<Json<Value>, ApiError> {
+    validate_model_input(&input.model_id, input.max_tokens)?;
+    let row = sqlx::query(
+        r#"
+        SELECT m.provider_id, m.model_route_id, p.name AS provider_name
+        FROM llm_models m
+        JOIN llm_providers p ON p.id = m.provider_id
+        WHERE m.id = ?
+        "#,
+    )
+    .bind(id)
+    .fetch_one(&state.pool)
+    .await?;
+    let route_label = format!(
+        "{}:{}",
+        row.get::<String, _>("provider_name"),
+        input.model_id
+    );
+    let route_config =
+        openai_route_config_json(&state.pool, id, &input.model_id, input.max_tokens).await?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query(
+        r#"
+        UPDATE llm_models
+        SET model_id = ?, max_tokens = ?, enabled = ?, updated_at = datetime('now')
+        WHERE id = ?
+        "#,
+    )
+    .bind(input.model_id)
+    .bind(input.max_tokens)
+    .bind(bool_to_i64(input.enabled))
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    if let Some(route_id) = row.get::<Option<i64>, _>("model_route_id") {
+        sqlx::query(
+            r#"
+            UPDATE model_routes
+            SET logical_name = ?, config_json = ?, disabled = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(route_label)
+        .bind(route_config)
+        .bind(bool_to_i64(!input.enabled))
+        .bind(route_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn set_default_llm_model(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<SetDefaultModelRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let column = match input.task_kind.as_str() {
+        "batch_summary" => "default_batch_summary",
+        "state_delta" => "default_state_delta",
+        _ => {
+            return Err(ApiError::BadRequest(
+                "task_kind must be batch_summary or state_delta".into(),
+            ))
+        }
+    };
+    let provider_enabled: i64 = sqlx::query_scalar(
+        r#"
+        SELECT p.enabled
+        FROM llm_models m
+        JOIN llm_providers p ON p.id = m.provider_id
+        WHERE m.id = ? AND m.enabled = 1
+        "#,
+    )
+    .bind(id)
+    .fetch_one(&state.pool)
+    .await?;
+    if provider_enabled == 0 {
+        return Err(ApiError::BadRequest(
+            "cannot set a model under a disabled provider as default".into(),
+        ));
+    }
+    let mut tx = state.pool.begin().await?;
+    sqlx::query(format!("UPDATE llm_models SET {column} = 0").as_str())
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(format!("UPDATE llm_models SET {column} = 1 WHERE id = ?").as_str())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "id": id, "task_kind": input.task_kind })))
+}
+
+async fn delete_llm_model(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let route_id: Option<i64> =
+        sqlx::query_scalar("SELECT model_route_id FROM llm_models WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await?
+            .flatten();
+    sqlx::query("DELETE FROM llm_models WHERE id = ?")
+        .bind(id)
+        .execute(&state.pool)
+        .await?;
+    if let Some(route_id) = route_id {
+        delete_or_sanitize_route(&state.pool, route_id).await?;
+    }
+    Ok(Json(json!({ "id": id, "deleted": true })))
+}
+
 async fn create_prompt(
     State(state): State<AppState>,
     Json(input): Json<CreatePromptRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    if input.name.trim().is_empty() || input.content.trim().is_empty() {
+    let task_kind = input
+        .task_kind
+        .clone()
+        .unwrap_or_else(|| input.purpose.clone());
+    let system_prompt = input.system_prompt.unwrap_or_default();
+    let user_prompt = input.user_prompt.unwrap_or_default();
+    let content = input
+        .content
+        .unwrap_or_else(|| format!("{system_prompt}\n\n---\n\n{user_prompt}"));
+    if input.name.trim().is_empty() || content.trim().is_empty() {
         return Err(ApiError::BadRequest(
             "prompt name and content are required".into(),
         ));
@@ -264,15 +565,76 @@ async fn create_prompt(
     .bind(template_id)
     .bind(input.name)
     .bind(input.purpose)
-    .bind(input.content)
+    .bind(&content)
     .bind(input.author_note.unwrap_or_default())
     .execute(&mut *tx)
     .await?
     .last_insert_rowid();
+    sqlx::query(
+        r#"
+        UPDATE prompt_versions
+        SET task_kind = ?, source = 'user', system_prompt = ?, user_prompt = ?, is_default = 0
+        WHERE id = ?
+        "#,
+    )
+    .bind(task_kind)
+    .bind(system_prompt)
+    .bind(user_prompt)
+    .bind(version_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(
         json!({ "id": version_id, "template_id": template_id, "version": 1 }),
     ))
+}
+
+async fn list_prompt_defaults(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<PromptVersionView>>, ApiError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT pv.*, (SELECT COUNT(*) FROM artifacts a WHERE a.prompt_version_id = pv.id) AS artifact_count
+        FROM prompt_versions pv
+        WHERE pv.source = 'system' AND pv.is_default = 1
+        ORDER BY pv.task_kind
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    rows.into_iter()
+        .map(prompt_from_row)
+        .collect::<Result<Vec<_>, _>>()
+        .map(Json)
+}
+
+async fn copy_default_prompt(
+    State(state): State<AppState>,
+    Json(input): Json<CopyDefaultPromptRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if input.name.trim().is_empty() {
+        return Err(ApiError::BadRequest("prompt name is required".into()));
+    }
+    let default = sqlx::query(
+        r#"
+        SELECT name, purpose, task_kind, content, system_prompt, user_prompt
+        FROM prompt_versions
+        WHERE task_kind = ? AND source = 'system' AND is_default = 1
+        "#,
+    )
+    .bind(&input.task_kind)
+    .fetch_one(&state.pool)
+    .await?;
+    let request = CreatePromptRequest {
+        name: input.name,
+        purpose: default.get("purpose"),
+        task_kind: Some(default.get("task_kind")),
+        content: Some(default.get("content")),
+        system_prompt: Some(default.get("system_prompt")),
+        user_prompt: Some(default.get("user_prompt")),
+        author_note: Some("copied from system default".to_string()),
+    };
+    create_prompt(State(state), Json(request)).await
 }
 
 async fn list_prompts(
@@ -340,10 +702,66 @@ async fn create_parameter(
     .execute(&mut *tx)
     .await?
     .last_insert_rowid();
+    let has_default: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM parameter_versions WHERE is_default = 1")
+            .fetch_one(&mut *tx)
+            .await?;
+    if has_default == 0 {
+        sqlx::query("UPDATE parameter_versions SET is_default = 1 WHERE id = ?")
+            .bind(version_id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(Json(
         json!({ "id": version_id, "set_id": set_id, "version": 1 }),
     ))
+}
+
+async fn update_parameter(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<UpdateParameterRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if input.name.trim().is_empty() {
+        return Err(ApiError::BadRequest("parameter name is required".into()));
+    }
+    sqlx::query(
+        r#"
+        UPDATE parameter_versions
+        SET name = ?, updated_at = datetime('now')
+        WHERE id = ?
+        "#,
+    )
+    .bind(input.name.trim())
+    .bind(id)
+    .execute(&state.pool)
+    .await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn set_default_parameter(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let exists: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM parameter_versions WHERE id = ? AND disabled = 0")
+            .bind(id)
+            .fetch_one(&state.pool)
+            .await?;
+    if exists == 0 {
+        return Err(ApiError::BadRequest("parameter version not found".into()));
+    }
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE parameter_versions SET is_default = 0")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE parameter_versions SET is_default = 1, updated_at = datetime('now') WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "id": id, "is_default": true })))
 }
 
 async fn list_parameters(
@@ -385,6 +803,18 @@ async fn create_job(
     State(state): State<AppState>,
     Json(input): Json<CreateJobRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let prompt_version_id = match input.prompt_version_id {
+        Some(id) => id,
+        None => default_prompt_id(&state.pool, "batch_summary").await?,
+    };
+    let parameter_version_id = match input.parameter_version_id {
+        Some(id) => id,
+        None => default_parameter_id(&state.pool).await?,
+    };
+    let model_route_id = match input.model_route_id {
+        Some(id) => id,
+        None => default_model_route_id(&state.pool).await?,
+    };
     let id = sqlx::query(
         r#"
         INSERT INTO jobs
@@ -394,9 +824,9 @@ async fn create_job(
         "#,
     )
     .bind(input.text_id)
-    .bind(input.prompt_version_id)
-    .bind(input.parameter_version_id)
-    .bind(input.model_route_id.unwrap_or(1))
+    .bind(prompt_version_id)
+    .bind(parameter_version_id)
+    .bind(model_route_id)
     .execute(&state.pool)
     .await?
     .last_insert_rowid();
@@ -465,6 +895,38 @@ async fn cancel_job(
     Ok(Json(json!({ "id": id, "status": "canceled" })))
 }
 
+async fn delete_job(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("DELETE FROM artifacts WHERE job_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM batch_summaries WHERE job_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM llm_requests WHERE job_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM job_events WHERE job_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let result = sqlx::query("DELETE FROM jobs WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::BadRequest(format!("job {id} not found")));
+    }
+    Ok(Json(json!({ "id": id, "deleted": true })))
+}
+
 async fn get_progress(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -491,9 +953,11 @@ async fn list_job_batch_summaries(
     let (limit, offset) = query.limit_offset();
     let rows = sqlx::query(
         r#"
-        SELECT * FROM batch_summaries
-        WHERE job_id = ?
-        ORDER BY batch_index
+        SELECT b.*, COALESCE(r.logical_name, 'route#' || b.model_route_id) AS model_label
+        FROM batch_summaries b
+        LEFT JOIN model_routes r ON r.id = b.model_route_id
+        WHERE b.job_id = ?
+        ORDER BY b.batch_index
         LIMIT ? OFFSET ?
         "#,
     )
@@ -512,10 +976,17 @@ async fn get_batch_summary(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<BatchSummaryView>, ApiError> {
-    let row = sqlx::query("SELECT * FROM batch_summaries WHERE id = ?")
-        .bind(id)
-        .fetch_one(&state.pool)
-        .await?;
+    let row = sqlx::query(
+        r#"
+        SELECT b.*, COALESCE(r.logical_name, 'route#' || b.model_route_id) AS model_label
+        FROM batch_summaries b
+        LEFT JOIN model_routes r ON r.id = b.model_route_id
+        WHERE b.id = ?
+        "#,
+    )
+    .bind(id)
+    .fetch_one(&state.pool)
+    .await?;
     Ok(Json(batch_from_row(row)?))
 }
 
@@ -596,7 +1067,12 @@ fn prompt_from_row(row: sqlx::sqlite::SqliteRow) -> Result<PromptVersionView, Ap
         version: row.get("version"),
         name: row.get("name"),
         purpose: row.get("purpose"),
+        task_kind: row.get("task_kind"),
+        source: row.get("source"),
         content: row.get("content"),
+        system_prompt: row.get("system_prompt"),
+        user_prompt: row.get("user_prompt"),
+        is_default: row.get::<i64, _>("is_default") != 0,
         author_note: row.get("author_note"),
         disabled: row.get::<i64, _>("disabled") != 0,
         created_at: row.get("created_at"),
@@ -613,6 +1089,7 @@ fn parameter_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ParameterVersionVi
         name: row.get("name"),
         config: serde_json::from_str(&row.get::<String, _>("config_json"))?,
         notes: row.get("notes"),
+        is_default: row.get::<i64, _>("is_default") != 0,
         disabled: row.get::<i64, _>("disabled") != 0,
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
@@ -632,6 +1109,9 @@ fn batch_from_row(row: sqlx::sqlite::SqliteRow) -> Result<BatchSummaryView, ApiE
         parameter_version_id: row.get("parameter_version_id"),
         schema_version: row.get("schema_version"),
         model_route_id: row.get("model_route_id"),
+        model_label: row
+            .try_get("model_label")
+            .unwrap_or_else(|_| format!("route#{}", row.get::<i64, _>("model_route_id"))),
         request_started_at: row.get("request_started_at"),
         request_ended_at: row.get("request_ended_at"),
         duration_ms: row.get("duration_ms"),
@@ -650,9 +1130,10 @@ fn batch_from_row(row: sqlx::sqlite::SqliteRow) -> Result<BatchSummaryView, ApiE
 fn job_select_sql(suffix: &str) -> String {
     format!(
         r#"
-        SELECT j.*, t.title AS text_title
+        SELECT j.*, t.title AS text_title, COALESCE(r.logical_name, 'route#' || j.model_route_id) AS model_label
         FROM jobs j
         JOIN texts t ON t.id = j.text_id
+        LEFT JOIN model_routes r ON r.id = j.model_route_id
         {suffix}
         "#
     )
@@ -666,6 +1147,7 @@ fn job_from_row(row: sqlx::sqlite::SqliteRow) -> JobView {
         prompt_version_id: row.get("prompt_version_id"),
         parameter_version_id: row.get("parameter_version_id"),
         model_route_id: row.get("model_route_id"),
+        model_label: row.get("model_label"),
         status: row.get("status"),
         total_chunks: row.get("total_chunks"),
         processed_chunks: row.get("processed_chunks"),
@@ -707,4 +1189,308 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+fn model_from_row(row: sqlx::sqlite::SqliteRow) -> LlmModelView {
+    LlmModelView {
+        id: row.get("id"),
+        provider_id: row.get("provider_id"),
+        model_id: row.get("model_id"),
+        max_tokens: row.get("max_tokens"),
+        enabled: row.get::<i64, _>("enabled") != 0,
+        default_batch_summary: row.get::<i64, _>("default_batch_summary") != 0,
+        default_state_delta: row.get::<i64, _>("default_state_delta") != 0,
+        model_route_id: row.get("model_route_id"),
+        route_label: row.get("route_label"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+fn validate_provider_input(
+    name: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<(), ApiError> {
+    if name.trim().is_empty() {
+        return Err(ApiError::BadRequest("provider name is required".into()));
+    }
+    if base_url.trim().is_empty() {
+        return Err(ApiError::BadRequest("base_url is required".into()));
+    }
+    if let Some(api_key) = api_key {
+        if api_key.trim().is_empty() {
+            return Err(ApiError::BadRequest("api_key is required".into()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_model_input(model_id: &str, max_tokens: i64) -> Result<(), ApiError> {
+    if model_id.trim().is_empty() {
+        return Err(ApiError::BadRequest("model_id is required".into()));
+    }
+    if max_tokens <= 0 {
+        return Err(ApiError::BadRequest("max_tokens must be positive".into()));
+    }
+    Ok(())
+}
+
+fn bool_to_i64(value: bool) -> i64 {
+    if value {
+        1
+    } else {
+        0
+    }
+}
+
+async fn insert_llm_model(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    provider_id: i64,
+    provider_name: &str,
+    base_url: &str,
+    api_key: &str,
+    input: CreateModelRequest,
+) -> Result<i64, ApiError> {
+    validate_model_input(&input.model_id, input.max_tokens)?;
+    let enabled = input.enabled.unwrap_or(true);
+    let route_label = format!("{}:{}", provider_name, input.model_id.trim());
+    let route_config = route_config_for_values(
+        provider_id,
+        0,
+        base_url,
+        api_key,
+        input.model_id.trim(),
+        input.max_tokens,
+    );
+    let route_id = sqlx::query(
+        r#"
+        INSERT INTO model_routes (logical_name, provider, config_json, disabled, created_at)
+        VALUES (?, 'openai-compatible', ?, ?, datetime('now'))
+        "#,
+    )
+    .bind(&route_label)
+    .bind(route_config)
+    .bind(bool_to_i64(!enabled))
+    .execute(&mut **tx)
+    .await?
+    .last_insert_rowid();
+    let model_id = sqlx::query(
+        r#"
+        INSERT INTO llm_models
+            (provider_id, model_id, max_tokens, enabled, model_route_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+        "#,
+    )
+    .bind(provider_id)
+    .bind(input.model_id.trim())
+    .bind(input.max_tokens)
+    .bind(bool_to_i64(enabled))
+    .bind(route_id)
+    .execute(&mut **tx)
+    .await?
+    .last_insert_rowid();
+    let route_config = route_config_for_values(
+        provider_id,
+        model_id,
+        base_url,
+        api_key,
+        input.model_id.trim(),
+        input.max_tokens,
+    );
+    sqlx::query("UPDATE model_routes SET config_json = ? WHERE id = ?")
+        .bind(route_config)
+        .bind(route_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(model_id)
+}
+
+async fn refresh_provider_model_routes(
+    pool: &SqlitePool,
+    provider_id: i64,
+) -> Result<(), ApiError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT m.id, m.model_id, m.max_tokens, m.enabled, m.model_route_id, p.name, p.base_url, p.api_key
+        FROM llm_models m
+        JOIN llm_providers p ON p.id = m.provider_id
+        WHERE m.provider_id = ?
+        "#,
+    )
+    .bind(provider_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        if let Some(route_id) = row.get::<Option<i64>, _>("model_route_id") {
+            let route_label = format!(
+                "{}:{}",
+                row.get::<String, _>("name"),
+                row.get::<String, _>("model_id")
+            );
+            let route_config = route_config_for_values(
+                provider_id,
+                row.get("id"),
+                &row.get::<String, _>("base_url"),
+                &row.get::<String, _>("api_key"),
+                &row.get::<String, _>("model_id"),
+                row.get("max_tokens"),
+            );
+            sqlx::query(
+                "UPDATE model_routes SET logical_name = ?, config_json = ?, disabled = ? WHERE id = ?",
+            )
+            .bind(route_label)
+            .bind(route_config)
+            .bind(bool_to_i64(row.get::<i64, _>("enabled") == 0))
+            .bind(route_id)
+            .execute(pool)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn openai_route_config_json(
+    pool: &SqlitePool,
+    llm_model_row_id: i64,
+    model_id: &str,
+    max_tokens: i64,
+) -> Result<String, ApiError> {
+    let row = sqlx::query(
+        r#"
+        SELECT p.id AS provider_id, p.base_url, p.api_key
+        FROM llm_models m
+        JOIN llm_providers p ON p.id = m.provider_id
+        WHERE m.id = ?
+        "#,
+    )
+    .bind(llm_model_row_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(route_config_for_values(
+        row.get("provider_id"),
+        llm_model_row_id,
+        &row.get::<String, _>("base_url"),
+        &row.get::<String, _>("api_key"),
+        model_id,
+        max_tokens,
+    ))
+}
+
+fn route_config_for_values(
+    provider_id: i64,
+    model_row_id: i64,
+    base_url: &str,
+    api_key: &str,
+    model_id: &str,
+    max_tokens: i64,
+) -> String {
+    json!({
+        "provider_id": provider_id,
+        "model_id": model_row_id,
+        "base_url": base_url,
+        "api_key": api_key,
+        "model": model_id,
+        "max_tokens": max_tokens
+    })
+    .to_string()
+}
+
+async fn default_prompt_id(pool: &SqlitePool, task_kind: &str) -> Result<i64, ApiError> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM prompt_versions WHERE task_kind = ? AND source = 'system' AND is_default = 1 LIMIT 1",
+    )
+    .bind(task_kind)
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn default_parameter_id(pool: &SqlitePool) -> Result<i64, ApiError> {
+    let default_id: Option<i64> = sqlx::query_scalar(
+        r#"
+        SELECT id
+        FROM parameter_versions
+        WHERE disabled = 0 AND is_default = 1
+        ORDER BY id DESC
+        LIMIT 1
+        "#,
+    )
+    .fetch_optional(pool)
+    .await?;
+    if let Some(id) = default_id {
+        return Ok(id);
+    }
+    Ok(sqlx::query_scalar(
+        r#"
+        SELECT id
+        FROM parameter_versions
+        WHERE disabled = 0
+        ORDER BY id DESC
+        LIMIT 1
+        "#,
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn default_model_route_id(pool: &SqlitePool) -> Result<i64, ApiError> {
+    let openai_route: Option<i64> = sqlx::query_scalar(
+        r#"
+        SELECT m.model_route_id
+        FROM llm_models m
+        JOIN llm_providers p ON p.id = m.provider_id
+        WHERE p.enabled = 1 AND m.enabled = 1 AND m.default_batch_summary = 1
+              AND m.model_route_id IS NOT NULL
+        ORDER BY p.id, m.id
+        LIMIT 1
+        "#,
+    )
+    .fetch_optional(pool)
+    .await?;
+    if openai_route.is_some() {
+        return Ok(openai_route.unwrap_or(1));
+    }
+    let openai_route: Option<i64> = sqlx::query_scalar(
+        r#"
+        SELECT m.model_route_id
+        FROM llm_models m
+        JOIN llm_providers p ON p.id = m.provider_id
+        WHERE p.enabled = 1 AND m.enabled = 1 AND m.model_route_id IS NOT NULL
+        ORDER BY p.id, m.id
+        LIMIT 1
+        "#,
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(openai_route.unwrap_or(1))
+}
+
+async fn delete_or_sanitize_route(pool: &SqlitePool, route_id: i64) -> Result<(), ApiError> {
+    let usage: i64 = sqlx::query_scalar(
+        r#"
+        SELECT
+          (SELECT COUNT(*) FROM jobs WHERE model_route_id = ?) +
+          (SELECT COUNT(*) FROM artifacts WHERE model_route_id = ?) +
+          (SELECT COUNT(*) FROM llm_requests WHERE model_route_id = ?)
+        "#,
+    )
+    .bind(route_id)
+    .bind(route_id)
+    .bind(route_id)
+    .fetch_one(pool)
+    .await?;
+    if usage == 0 {
+        sqlx::query("DELETE FROM model_routes WHERE id = ?")
+            .bind(route_id)
+            .execute(pool)
+            .await?;
+    } else {
+        sqlx::query(
+            "UPDATE model_routes SET disabled = 1, config_json = '{\"deleted\":true}' WHERE id = ?",
+        )
+        .bind(route_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
 }

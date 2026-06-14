@@ -71,9 +71,12 @@ impl Default for ParameterConfig {
             chapter_rules: ChapterRuleConfig {
                 enabled: true,
                 patterns: vec![
-                    "第*章".to_string(),
-                    "第*回".to_string(),
-                    "Chapter *".to_string(),
+                    r"第[零一二三四五六七八九十百千万\d]+章".to_string(),
+                    r"第[零一二三四五六七八九十百千万\d]+节".to_string(),
+                    r"Chapter\s+\d+".to_string(),
+                    r"CHAPTER\s+\d+".to_string(),
+                    "开篇".to_string(),
+                    "开头".to_string(),
                 ],
             },
         }
@@ -111,7 +114,12 @@ pub struct PromptVersionView {
     pub version: i64,
     pub name: String,
     pub purpose: String,
+    pub task_kind: String,
+    pub source: String,
     pub content: String,
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub is_default: bool,
     pub author_note: String,
     pub disabled: bool,
     pub created_at: String,
@@ -127,6 +135,7 @@ pub struct ParameterVersionView {
     pub name: String,
     pub config: ParameterConfig,
     pub notes: String,
+    pub is_default: bool,
     pub disabled: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -141,6 +150,7 @@ pub struct JobView {
     pub prompt_version_id: i64,
     pub parameter_version_id: i64,
     pub model_route_id: i64,
+    pub model_label: String,
     pub status: String,
     pub total_chunks: i64,
     pub processed_chunks: i64,
@@ -180,6 +190,7 @@ pub struct BatchSummaryView {
     pub parameter_version_id: i64,
     pub schema_version: i64,
     pub model_route_id: i64,
+    pub model_label: String,
     pub request_started_at: String,
     pub request_ended_at: String,
     pub duration_ms: i64,
@@ -213,12 +224,48 @@ pub struct ArtifactView {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LlmProviderView {
+    pub id: i64,
+    pub name: String,
+    pub base_url: String,
+    pub api_key_set: bool,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub models: Vec<LlmModelView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LlmModelView {
+    pub id: i64,
+    pub provider_id: i64,
+    pub model_id: String,
+    pub max_tokens: i64,
+    pub enabled: bool,
+    pub default_batch_summary: bool,
+    pub default_state_delta: bool,
+    pub model_route_id: Option<i64>,
+    pub route_label: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreatePromptRequest {
     pub name: String,
     pub purpose: String,
-    pub content: String,
+    pub task_kind: Option<String>,
+    pub content: Option<String>,
+    pub system_prompt: Option<String>,
+    pub user_prompt: Option<String>,
     pub author_note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CopyDefaultPromptRequest {
+    pub task_kind: String,
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -229,11 +276,52 @@ pub struct CreateParameterRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct UpdateParameterRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct CreateJobRequest {
     pub text_id: i64,
-    pub prompt_version_id: i64,
-    pub parameter_version_id: i64,
+    pub prompt_version_id: Option<i64>,
+    pub parameter_version_id: Option<i64>,
     pub model_route_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateProviderRequest {
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub enabled: Option<bool>,
+    pub models: Option<Vec<CreateModelRequest>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateProviderRequest {
+    pub name: String,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateModelRequest {
+    pub model_id: String,
+    pub max_tokens: i64,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateModelRequest {
+    pub model_id: String,
+    pub max_tokens: i64,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetDefaultModelRequest {
+    pub task_kind: String,
 }
 
 #[derive(Debug, Deserialize)]

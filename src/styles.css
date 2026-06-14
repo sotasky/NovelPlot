@@ -49,10 +49,25 @@ button:disabled,
   opacity: 0.5;
 }
 
+.compact {
+  min-height: 30px;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
 .primary {
   background: #1f6f63;
   border-color: #1f6f63;
   color: white;
+}
+
+.danger {
+  border-color: #e6b6ae;
+  color: #9b2d1f;
+}
+
+.danger:hover {
+  border-color: #c74835;
 }
 
 .app-shell {
@@ -148,10 +163,107 @@ h3 {
   align-items: start;
 }
 
+.task-page {
+  display: grid;
+  gap: 16px;
+}
+
+.task-list-panel {
+  min-width: 0;
+}
+
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .split-view {
   display: grid;
   grid-template-columns: minmax(360px, 520px) minmax(0, 1fr);
   gap: 16px;
+}
+
+.reader-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 420px);
+  gap: 16px;
+  align-items: start;
+}
+
+.reader-toolbar {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) minmax(260px, 1fr) auto;
+  gap: 14px;
+  align-items: end;
+}
+
+.reader-toolbar label {
+  margin-bottom: 0;
+}
+
+.summary-reader {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 10px;
+}
+
+.summary-card {
+  border: 1px solid #d8dee3;
+  border-radius: 8px;
+  background: #ffffff;
+  padding: 14px 16px;
+  cursor: default;
+}
+
+.summary-card:hover {
+  border-color: #b9d3cc;
+  background: #fbfdfc;
+}
+
+.summary-card header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 8px;
+}
+
+.summary-card header span {
+  color: #155c51;
+  font-weight: 700;
+}
+
+.summary-card header small {
+  color: #66717d;
+}
+
+.summary-card p {
+  color: #26323d;
+  line-height: 1.75;
+  white-space: pre-wrap;
+}
+
+.batch-detail-modal {
+  width: min(980px, 100%);
+}
+
+.jump-target {
+  border: 1px solid #d8e7e2;
+  border-radius: 6px;
+  background: #f5faf8;
+  color: #155c51;
+  cursor: pointer;
+  font-weight: 700;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+}
+
+.status-stack {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .panel {
@@ -180,6 +292,47 @@ label {
   margin-bottom: 12px;
   color: #44515d;
   font-weight: 600;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.config-section {
+  border-top: 1px solid #edf0f2;
+  padding-top: 12px;
+  margin-top: 12px;
+}
+
+.config-section h3 {
+  margin-top: 0;
+  color: #26323d;
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.checkbox-row input {
+  width: auto;
+}
+
+.pattern-list {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.pattern-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
 }
 
 input,
@@ -315,6 +468,16 @@ tbody tr:hover {
   color: #8a5516;
 }
 
+.status.system {
+  background: #e6eef8;
+  color: #28577a;
+}
+
+.status.user {
+  background: #e8f1ee;
+  color: #155c51;
+}
+
 .event-list {
   display: grid;
   gap: 8px;
@@ -347,6 +510,39 @@ tbody tr:hover {
   color: #9b2d1f;
 }
 
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  background: rgba(31, 41, 51, 0.32);
+  padding: 20px;
+}
+
+.modal-panel {
+  width: min(720px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  border: 1px solid #d8dee3;
+  border-radius: 8px;
+  background: #ffffff;
+  padding: 16px;
+  box-shadow: 0 18px 60px rgba(31, 41, 51, 0.22);
+}
+
+.task-detail-modal {
+  width: min(920px, 100%);
+}
+
+.task-event-list {
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid #edf0f2;
+  border-radius: 6px;
+  padding: 8px;
+}
+
 pre {
   max-height: calc(100vh - 220px);
   overflow: auto;
@@ -354,6 +550,16 @@ pre {
   border-radius: 6px;
   background: #f8faf9;
   padding: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.detail-block {
+  border-bottom: 1px solid #edf0f2;
+  padding: 8px 0 10px;
+}
+
+.detail-block p {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -393,12 +599,15 @@ pre {
   }
 
   .workspace-grid,
-  .split-view {
+  .split-view,
+  .reader-layout,
+  .reader-toolbar {
     grid-template-columns: 1fr;
   }
 
   .metric-row,
-  .lineage-grid {
+  .lineage-grid,
+  .form-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
