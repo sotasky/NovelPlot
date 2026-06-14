@@ -1,0 +1,11 @@
+node_modules/
+dist/
+target/
+backend/target/
+src-tauri/target/
+*.db
+*.db-shm
+*.db-wal
+*.log
+.env
+.DS_Store
