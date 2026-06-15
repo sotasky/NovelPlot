@@ -1,4 +1,4 @@
-mod chunking;
+﻿mod chunking;
 mod db;
 mod export;
 mod jobs;
@@ -7,6 +7,7 @@ mod models;
 mod routes;
 
 use std::{net::SocketAddr, str::FromStr, sync::Arc};
+use tokio::sync::Semaphore;
 
 use anyhow::Context;
 use axum::extract::DefaultBodyLimit;
@@ -45,6 +46,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         llm: Arc::new(RoutedLlmProvider::new(pool.clone())),
         pool,
+        batch_semaphore: Arc::new(Semaphore::new(4)),
     };
 
     let app = routes::router(state)

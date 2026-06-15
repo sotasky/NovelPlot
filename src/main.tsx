@@ -6,13 +6,11 @@ import {
   Bot,
   Braces,
   ClipboardList,
-  Database,
   Download,
   FileText,
   Pause,
   Play,
   Plus,
-  RefreshCw,
   Save,
   Settings2,
   ScrollText,
@@ -20,6 +18,8 @@ import {
   Trash2,
   Upload,
   X,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from "lucide-react";
 import "./styles.css";
 
@@ -211,9 +211,9 @@ key_events 只记录真正影响后续理解的事件。
 discarded_filler 用一句话概括被压缩或丢弃的水文。`;
 
 const tabs = [
+  { id: "batch", label: "Batch Summary", icon: ScrollText },
   { id: "texts", label: "文本库", icon: BookOpen },
   { id: "jobs", label: "任务", icon: ClipboardList },
-  { id: "batch", label: "Batch Summary", icon: ScrollText },
   { id: "prompts", label: "任务 Prompt", icon: FileText },
   { id: "providers", label: "模型配置", icon: Bot },
   { id: "parameters", label: "参数", icon: Settings2 },
@@ -223,7 +223,8 @@ const tabs = [
 type TabId = (typeof tabs)[number]["id"];
 
 function App() {
-  const [activeTab, setActiveTab] = React.useState<TabId>("texts");
+  const [activeTab, setActiveTab] = React.useState<TabId>("batch");
+  const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false);
   const [texts, setTexts] = React.useState<TextItem[]>([]);
   const [prompts, setPrompts] = React.useState<PromptVersion[]>([]);
   const [promptDefaults, setPromptDefaults] = React.useState<PromptVersion[]>([]);
@@ -237,28 +238,32 @@ function App() {
   const [status, setStatus] = React.useState("未连接");
 
   const refreshAll = React.useCallback(async () => {
-    const [textsData, promptsData, defaultsData, parametersData, providersData, jobsData] = await Promise.all([
-      api<TextItem[]>("/api/texts"),
-      api<PromptVersion[]>("/api/prompts"),
-      api<PromptVersion[]>("/api/prompt-defaults"),
-      api<ParameterVersion[]>("/api/parameters"),
-      api<LlmProviderConfig[]>("/api/llm-providers"),
-      api<Job[]>("/api/jobs"),
+    setStatus("加载中...");
+    function settle<T>(p: Promise<T>) { return p.then((v) => ({ ok: true as const, v })).catch(() => ({ ok: false as const, v: null as T | null })); }
+    const [textsR, promptsR, defaultsR, paramsR, providersR, jobsR] = await Promise.all([
+      settle(api<TextItem[]>("/api/texts")),
+      settle(api<PromptVersion[]>("/api/prompts")),
+      settle(api<PromptVersion[]>("/api/prompt-defaults")),
+      settle(api<ParameterVersion[]>("/api/parameters")),
+      settle(api<LlmProviderConfig[]>("/api/llm-providers")),
+      settle(api<Job[]>("/api/jobs")),
     ]);
-    setTexts(textsData);
-    setPrompts(promptsData);
-    setPromptDefaults(defaultsData);
-    setParameters(parametersData);
-    setProviders(providersData);
-    setJobs(jobsData);
-    if (!selectedJobId && jobsData.length > 0) {
-      setSelectedJobId(jobsData[0].id);
+    if (textsR.ok) setTexts(textsR.v);
+    if (promptsR.ok) setPrompts(promptsR.v);
+    if (defaultsR.ok) setPromptDefaults(defaultsR.v);
+    if (paramsR.ok) setParameters(paramsR.v);
+    if (providersR.ok) setProviders(providersR.v);
+    if (jobsR.ok) {
+      setJobs(jobsR.v);
+      if (!selectedJobId && jobsR.v.length > 0) {
+        setSelectedJobId(jobsR.v[0].id);
+      }
     }
     setStatus("已同步");
   }, [selectedJobId]);
 
   React.useEffect(() => {
-    refreshAll().catch((error: Error) => setStatus(error.message));
+    refreshAll();
   }, [refreshAll]);
 
   React.useEffect(() => {
@@ -297,13 +302,12 @@ function App() {
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <Database size={24} />
-          <div>
-            <strong>NovelPlot</strong>
-            <span>故事线工作台</span>
-          </div>
+      <aside className={`sidebar ${sidebarCollapsed ? "collapsed" : ""}`}>
+        <div className="brand" onClick={() => setSidebarCollapsed(!sidebarCollapsed)} style={{ cursor: "pointer" }}>
+          {!sidebarCollapsed && <strong>NovelPlot</strong>}
+          <span className="sidebar-toggle">
+            {sidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+          </span>
         </div>
         <nav>
           {tabs.map((tab) => {
@@ -316,7 +320,7 @@ function App() {
                 title={tab.label}
               >
                 <Icon size={18} />
-                <span>{tab.label}</span>
+                {!sidebarCollapsed && <span>{tab.label}</span>}
               </button>
             );
           })}
@@ -324,15 +328,6 @@ function App() {
       </aside>
 
       <main>
-        <header className="topbar">
-          <div>
-            <h1>{tabs.find((tab) => tab.id === activeTab)?.label}</h1>
-            <p>{status}</p>
-          </div>
-          <button className="icon-button" onClick={() => refreshAll()} title="刷新">
-            <RefreshCw size={18} />
-          </button>
-        </header>
 
         {activeTab === "texts" && <TextsView texts={texts} onUploaded={refreshAll} />}
         {activeTab === "jobs" && (
@@ -889,15 +884,53 @@ function PromptsView({
   defaults: PromptVersion[];
   onChanged: () => Promise<void>;
 }) {
+  const [showCreate, setShowCreate] = React.useState(false);
   const [taskKind, setTaskKind] = React.useState("batch_summary");
-  const [name, setName] = React.useState("自定义 Batch Summary Prompt");
-  const [systemPrompt, setSystemPrompt] = React.useState(fallbackBatchSystemPrompt);
-  const [userPrompt, setUserPrompt] = React.useState(fallbackBatchUserPrompt);
+  const [copyFromId, setCopyFromId] = React.useState("");
+  const [name, setName] = React.useState("");
+  const [systemPrompt, setSystemPrompt] = React.useState("");
+  const [userPrompt, setUserPrompt] = React.useState("");
 
-  const restoreDefault = () => {
-    const prompt = defaults.find((item) => item.task_kind === taskKind);
-    setSystemPrompt(prompt?.system_prompt || fallbackBatchSystemPrompt);
-    setUserPrompt(prompt?.user_prompt || fallbackBatchUserPrompt);
+  const resetForm = () => {
+    setTaskKind("batch_summary");
+    setCopyFromId("");
+    setName("");
+    setSystemPrompt("");
+    setUserPrompt("");
+  };
+
+  const handleCopyFrom = (id: string) => {
+    setCopyFromId(id);
+    if (!id) {
+      const def = defaults.find((d) => d.task_kind === taskKind);
+      setName("");
+      setSystemPrompt(def?.system_prompt || "");
+      setUserPrompt(def?.user_prompt || "");
+      return;
+    }
+    const src = prompts.find((p) => String(p.id) === id);
+    if (src) {
+      setName(`${src.name} 副本`);
+      setSystemPrompt(src.system_prompt);
+      setUserPrompt(src.user_prompt);
+    }
+  };
+
+  const handleTaskKindChange = (kind: string) => {
+    setTaskKind(kind);
+    if (!copyFromId) {
+      const def = defaults.find((d) => d.task_kind === kind);
+      setSystemPrompt(def?.system_prompt || "");
+      setUserPrompt(def?.user_prompt || "");
+    }
+  };
+
+  const openCreate = () => {
+    resetForm();
+    const def = defaults.find((d) => d.task_kind === "batch_summary");
+    setSystemPrompt(def?.system_prompt || "");
+    setUserPrompt(def?.user_prompt || "");
+    setShowCreate(true);
   };
 
   const create = async () => {
@@ -911,75 +944,111 @@ function PromptsView({
         user_prompt: userPrompt,
       }),
     });
+    setShowCreate(false);
     await onChanged();
   };
 
+  const sameTaskPrompts = prompts.filter((p) => p.task_kind === taskKind);
+
   return (
-    <section className="workspace-grid">
-      <div className="panel">
+    <section className="task-page">
+      <div className="panel task-list-panel">
         <div className="panel-heading">
-          <h2>编辑任务 Prompt</h2>
-          <FileText size={18} />
+          <h2>任务 Prompt</h2>
+          <button className="primary" onClick={openCreate}>
+            <Plus size={16} />
+            <span>新建</span>
+          </button>
         </div>
-        <label>
-          任务
-          <select value={taskKind} onChange={(event) => setTaskKind(event.target.value)}>
-            <option value="batch_summary">batch_summary</option>
-            <option value="state_delta">state_delta</option>
-          </select>
-        </label>
-        <label>
-          名称
-          <input value={name} onChange={(event) => setName(event.target.value)} />
-        </label>
-        <label>
-          System Prompt
-          <textarea rows={10} value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} />
-        </label>
-        <label>
-          User Prompt
-          <textarea rows={12} value={userPrompt} onChange={(event) => setUserPrompt(event.target.value)} />
-        </label>
-        <div className="button-row">
-          <button onClick={restoreDefault}>
-            <RefreshCw size={16} />
-            <span>恢复默认</span>
-          </button>
-          <button className="primary" onClick={create}>
-            <Save size={16} />
-            <span>保存版本</span>
-          </button>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>名称</th>
+                <th>任务</th>
+                <th>来源</th>
+                <th>引用</th>
+              </tr>
+            </thead>
+            <tbody>
+              {prompts.map((prompt) => (
+                <tr key={prompt.id} onClick={() => {
+                  setTaskKind(prompt.task_kind);
+                  setCopyFromId(String(prompt.id));
+                  setName(prompt.source === "system" ? `${prompt.name} 副本` : prompt.name);
+                  setSystemPrompt(prompt.system_prompt);
+                  setUserPrompt(prompt.user_prompt);
+                  setShowCreate(true);
+                }}>
+                  <td>{prompt.id}</td>
+                  <td>{prompt.name} v{prompt.version}</td>
+                  <td>{prompt.task_kind}</td>
+                  <td><span className={`status ${prompt.source}`}>{prompt.source === "system" ? "系统默认" : "用户自定义"}</span></td>
+                  <td>{prompt.artifact_count}</td>
+                </tr>
+              ))}
+              {prompts.length === 0 && (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: "center", color: "#999", padding: "24px" }}>
+                    暂无 Prompt，点击右上角"新建"添加
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
         </div>
       </div>
-      <TablePanel title="Prompt 版本">
-        <table>
-          <thead>
-            <tr>
-              <th>ID</th>
-              <th>名称</th>
-              <th>任务</th>
-              <th>来源</th>
-              <th>引用</th>
-            </tr>
-          </thead>
-          <tbody>
-            {prompts.map((prompt) => (
-              <tr key={prompt.id} onClick={() => {
-                setTaskKind(prompt.task_kind);
-                setName(prompt.source === "system" ? `${prompt.name} 副本` : prompt.name);
-                setSystemPrompt(prompt.system_prompt);
-                setUserPrompt(prompt.user_prompt);
-              }}>
-                <td>{prompt.id}</td>
-                <td>{prompt.name} v{prompt.version}</td>
-                <td>{prompt.task_kind}</td>
-                <td><span className={`status ${prompt.source}`}>{prompt.source === "system" ? "系统默认" : "用户自定义"}</span></td>
-                <td>{prompt.artifact_count}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </TablePanel>
+
+      {showCreate && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal-panel">
+            <div className="panel-heading">
+              <h2>新建 Prompt</h2>
+              <button className="icon-button" onClick={() => setShowCreate(false)} title="关闭">
+                <X size={18} />
+              </button>
+            </div>
+            <label>
+              任务类型
+              <select value={taskKind} onChange={(e) => handleTaskKindChange(e.target.value)}>
+                <option value="batch_summary">batch_summary</option>
+                <option value="state_delta">state_delta</option>
+              </select>
+            </label>
+            {sameTaskPrompts.length > 0 && (
+              <label>
+                从已有 Prompt 复制（可选）
+                <select value={copyFromId} onChange={(e) => handleCopyFrom(e.target.value)}>
+                  <option value="">不复制，新建空白</option>
+                  {sameTaskPrompts.map((p) => (
+                    <option key={p.id} value={p.id}>{p.name} v{p.version} [{p.source === "system" ? "系统" : "用户"}]</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <label>
+              名称
+              <input value={name} onChange={(e) => setName(e.target.value)} placeholder="输入 Prompt 名称" />
+            </label>
+            <label>
+              System Prompt
+              <textarea rows={10} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} />
+            </label>
+            <label>
+              User Prompt
+              <textarea rows={12} value={userPrompt} onChange={(e) => setUserPrompt(e.target.value)} />
+            </label>
+            <div className="button-row">
+              <button onClick={() => setShowCreate(false)}>取消</button>
+              <button className="primary" disabled={!name} onClick={create}>
+                <Save size={16} />
+                <span>保存</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
@@ -1687,14 +1756,19 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   if (init?.body && !(init.body instanceof FormData)) {
     headers.set("Content-Type", "application/json");
   }
-  const response = await fetch(apiUrl(path), { ...init, headers });
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `${response.status} ${response.statusText}`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const response = await fetch(apiUrl(path), { ...init, headers, signal: controller.signal });
+    if (!response.ok) {
+      const text = await response.text();
+      throw new Error(text || `${response.status} ${response.statusText}`);
+    }
+    return response.json();
+  } finally {
+    clearTimeout(timer);
   }
-  return response.json();
 }
-
 function apiUrl(path: string) {
   if (/^https?:\/\//.test(path)) {
     return path;

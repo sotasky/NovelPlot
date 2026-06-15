@@ -1,3 +1,4 @@
+﻿use tokio::sync::Semaphore;
 use std::sync::Arc;
 
 use axum::{
@@ -28,6 +29,7 @@ use crate::{
 pub struct AppState {
     pub pool: SqlitePool,
     pub llm: Arc<dyn LlmProvider>,
+    pub batch_semaphore: Arc<Semaphore>,
 }
 
 #[derive(Debug, thiserror::Error)]

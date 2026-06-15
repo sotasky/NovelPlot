@@ -100,9 +100,22 @@ NovelPlot 是面向长篇叙事文本的多端故事线整理工具。系统支�
 - 每个 chunk 记录章节提示 (`chapter_hint`)
 - Token 估算：字符数 / 1.8 向上取整
 
+**章节规则配置**:
+- 章节规则存储在 `ParameterConfig.chapter_rules` 中
+- 每条规则是一个正则表达式字符串
+- 默认预置 6 条规则：
+  - `第[零一二三四五六七八九十百千万\d]+章`
+  - `第[零一二三四五六七八九十百千万\d]+节`
+  - `Chapter\s+\d+`
+  - `CHAPTER\s+\d+`
+  - `开篇`
+  - `开头`
+- 用户可在参数版本编辑中增删规则
+- 章节规则与参数版本绑定，不同参数版本可使用不同规则集
+
 ### 4.2 任务执行模块 (`jobs.rs`)
 
-管理任务的生命周期：创建、启动、暂停、恢复、取消。
+管理任务的生命周期：创建、启动、暂停、恢复、取消、删除。
 
 **执行流程**:
 1. 从数据库加载任务配置（文本、提示词、参数、模型路由）
@@ -114,8 +127,13 @@ NovelPlot 是面向长篇叙事文本的多端故事线整理工具。系统支�
 
 **可恢复性**:
 - 每个批次完成后立即持久化结果
-- 恢复任务时跳过已存在的批次（基于 `job_id + batch_index` 唯一性）
+- 恢复任务时跳过已存在的批次（基于 `job_id + batch_index` 唯一性约束）
 - 任务状态检查点：每个批次处理前检查任务是否仍在运行
+
+**删除行为**:
+- 删除任务时级联删除关联制品：`artifacts`、`batch_summaries`、`llm_requests`、`job_events`
+- **不删除**输入文件（`texts` 记录保留）
+- 使用事务保证删除的原子性
 
 ### 4.3 LLM 适配模块 (`llm.rs`)
 
@@ -129,6 +147,11 @@ NovelPlot 是面向长篇叙事文本的多端故事线整理工具。系统支�
 - `model_routes` 表存储路由配置（logical_name + config_json）
 - `RoutedLlmProvider` 根据 route_id 动态选择供应商
 - 支持运行时切换供应商，无需重启服务
+
+**默认模型配置**:
+- 按任务类型（`batch_summary` / `state_delta`）分别设置默认模型
+- 通过 `llm_models.default_batch_summary` 和 `llm_models.default_state_delta` 字段控制
+- 新建任务时可选择使用哪个模型路由
 
 ### 4.4 数据库模块 (`db.rs`)
 
@@ -190,6 +213,7 @@ llm_providers            # LLM 供应商配置
 llm_models               # LLM 模型配置
 ├── id, provider_id (FK→llm_providers), model_id
 ├── max_tokens, enabled, model_route_id
+├── default_batch_summary, default_state_delta
 ├── created_at, updated_at
 └── UNIQUE(provider_id, model_id)
 
@@ -218,6 +242,7 @@ batch_summaries          # 批次摘要
 ├── prompt_tokens, completion_tokens, total_tokens
 ├── json_parse_status, validation_status
 ├── cached, content_hash, content_json, error
+└── UNIQUE(job_id, batch_index)
 
 artifacts                # 生成物血缘
 ├── id, artifact_type, source_table, source_id
@@ -243,7 +268,7 @@ texts ─────────┬──────────────�
 text_chunks              jobs ──────────────────────────► artifacts
   (切块结果)               │                              (生成物血缘)
                           │
-                          ├──► batch_summaries (批次摘要)
+                          ├──► batch_summaries (批次摘要，含 text_id)
                           │
                           ├──► job_events (事件日志)
                           │
@@ -252,8 +277,25 @@ text_chunks              jobs ────────────────�
 prompt_versions ◄──────────┐
                            │
 parameter_versions ◄───────┤
+  (含 chapter_rules)       │
                            │
 model_routes ◄─────────────┴──── jobs (任务配置引用)
+  (含 default_batch_summary  ──── llm_models (按任务类型设默认)
+   default_state_delta)
+```
+
+### 5.3 制品删除级联
+
+```
+DELETE FROM jobs WHERE id = ?
+    │
+    ├── DELETE FROM artifacts WHERE job_id = ?
+    ├── DELETE FROM batch_summaries WHERE job_id = ?
+    ├── DELETE FROM llm_requests WHERE job_id = ?
+    ├── DELETE FROM job_events WHERE job_id = ?
+    └── DELETE FROM jobs WHERE id = ?
+    
+    ✗ 不删除 texts（输入文件保留）
 ```
 
 ## 6. 任务处理流程
@@ -290,11 +332,12 @@ model_routes ◄─────────────┴──── jobs (任
 │     ├── texts.content (原始文本)                      │
 │     ├── prompt_versions (system_prompt + user_prompt) │
 │     ├── parameter_versions.config_json (切块/批次参数) │
+│     │   └── chapter_rules (正则表达式列表)             │
 │     └── model_routes (LLM 供应商路由)                  │
 │                                                      │
 │  2. 文本切块 (ensure_chunks)                          │
 │     ├── 按 chunk_target_chars 目标大小切分             │
-│     ├── 章节边界检测                                   │
+│     ├── 使用 chapter_rules 正则检测章节边界             │
 │     └── 存入 text_chunks 表                           │
 │                                                      │
 │  3. 组装批次                                          │
@@ -303,6 +346,7 @@ model_routes ◄─────────────┴──── jobs (任
 │  4. 逐批次处理                                        │
 │     ├── 检查任务状态 (is_job_running)                  │
 │     ├── 跳过已存在批次 (batch_exists)                  │
+│     │   └── 基于 UNIQUE(job_id, batch_index) 约束     │
 │     ├── 构建 LLM 请求                                 │
 │     │   ├── system_prompt + user_prompt               │
 │     │   └── chunk 文本拼接                             │
@@ -310,7 +354,8 @@ model_routes ◄─────────────┴──── jobs (任
 │     ├── 解析响应 + JSON 校验                           │
 │     ├── 持久化 batch_summaries + artifacts            │
 │     ├── 记录 llm_requests                             │
-│     └── 更新 job 进度                                  │
+│     └── 更新 job 进度 (completed_batches +             │
+│         processed_chunks)                             │
 │                                                      │
 │  5. 所有批次完成                                       │
 │     └── 状态: running → completed                     │
@@ -358,9 +403,25 @@ model_routes ◄─────────────┴──── jobs (任
     ┌──────────────────────────────────┐
     │  任何状态 ──────────► canceled   │
     └──────────────────────────────────┘
+
+         delete_job()
+    ┌──────────────────────────────────────────────────┐
+    │  任何状态 ──► 级联删除制品 ──► 保留输入文件      │
+    └──────────────────────────────────────────────────┘
 ```
 
-### 6.3 任务可恢复性设计
+### 6.3 任务操作与状态对应
+
+| 任务状态 | 启动/恢复 | 暂停 | 取消 | 删除 |
+|---------|----------|------|------|------|
+| `pending` | ✅ | ❌ 灰色 | ❌ 灰色 | ✅ |
+| `running` | ❌ 灰色 | ✅ | ✅ | ✅ |
+| `paused` | ✅ | ❌ 灰色 | ✅ | ✅ |
+| `completed` | ❌ 灰色 | ❌ 灰色 | ❌ 灰色 | ✅ |
+| `failed` | ✅ | ❌ 灰色 | ❌ 灰色 | ✅ |
+| `canceled` | ✅ | ❌ 灰色 | ❌ 灰色 | ✅ |
+
+### 6.4 任务可恢复性设计
 
 ```
 任务中断/暂停
@@ -404,7 +465,7 @@ model_routes ◄─────────────┴──── jobs (任
 /api/parameters                      GET    参数版本列表
 /api/parameters                      POST   创建参数版本
 /api/parameters/:id                  GET    参数版本详情
-/api/parameters/:id                  PUT    更新参数版本
+/api/parameters/:id                  PUT    更新参数版本（仅名称）
 /api/parameters/:id/default          POST   设为默认参数
 
 /api/llm-providers                   GET    LLM 供应商列表
@@ -414,12 +475,12 @@ model_routes ◄─────────────┴──── jobs (任
 /api/llm-providers/:id/models        POST   添加模型
 /api/llm-models/:id                  PUT    更新模型
 /api/llm-models/:id                  DELETE 删除模型
-/api/llm-models/:id/default          POST   设为默认模型
+/api/llm-models/:id/default          POST   设为默认模型（按任务类型）
 
 /api/jobs                            GET    任务列表
 /api/jobs                            POST   创建任务
 /api/jobs/:id                        GET    任务详情
-/api/jobs/:id                        DELETE 删除任务
+/api/jobs/:id                        DELETE 删除任务（级联删除制品，保留输入文件）
 /api/jobs/:id/start                  POST   启动/恢复任务
 /api/jobs/:id/resume                 POST   恢复任务
 /api/jobs/:id/pause                  POST   暂停任务
@@ -446,15 +507,15 @@ src/
 
 ### 8.2 页面/视图划分
 
-| 视图 | 功能 |
-|------|------|
-| **文本管理** | 上传 .txt 文件、查看文本列表、文本详情 |
-| **提示词管理** | 查看/创建/编辑提示词版本、系统默认 vs 用户自定义 |
-| **参数管理** | 查看/创建/编辑参数版本、配置切块和批次参数 |
-| **LLM 供应商** | 配置 OpenAI 兼容供应商、管理模型列表 |
-| **任务管理** | 创建任务、启动/暂停/恢复/取消、查看进度和事件 |
-| **Batch Summary** | 按批次查看摘要列表和详情、查看血缘信息 |
-| **导出** | 按任务导出 JSON 或 Markdown |
+| 视图 | 交互模式 | 功能 |
+|------|---------|------|
+| **文本管理** | 列表 + 详情 | 上传 .txt 文件、查看文本列表、文本详情 |
+| **提示词管理** | 列表 + 编辑 | 查看/创建/编辑提示词版本、系统默认 vs 用户自定义 |
+| **参数管理** | 列表优先 + 新建弹窗 | 查看参数版本列表、创建参数版本（弹窗）、编辑名称、设为默认 |
+| **LLM 供应商** | 列表优先 + 新建弹窗 | 配置 OpenAI 兼容供应商、管理模型列表、按任务类型设默认 |
+| **任务管理** | 列表优先 + 新建弹窗 + 详情弹窗 | 任务列表、创建任务（弹窗）、双击查看详情（弹窗） |
+| **Batch Summary** | 文件筛选 + 摘要块列表 + 详情弹窗 | 按文件筛选、连续阅读摘要、双击查看详情、双击跳转任务 |
+| **导出** | 按任务选择 | 按任务导出 JSON 或 Markdown |
 
 ### 8.3 前端状态管理
 
@@ -462,6 +523,50 @@ src/
 - 通过 `api()` 辅助函数调用后端 API
 - API 基础地址：`http://127.0.0.1:27789`（通过环境变量 `VITE_API_BASE_URL` 可覆盖）
 - Vite 开发服务器将 `/api` 代理到后端地址
+
+### 8.4 任务标签页交互设计
+
+```
+┌─────────────────────────────────────────────────┐
+│ 任务列表                              [+ 新建]  │
+├─────────────────────────────────────────────────┤
+│ ┌───┬────────┬──────┬───────┬──────┬─────────┐ │
+│ │ID │ 文本   │ 状态 │ 进度  │ 模型 │ 操作    │ │
+│ ├───┼────────┼──────┼───────┼──────┼─────────┤ │
+│ │ 1 │ 小说A  │完成  │10/10 │GPT-4o│[删除]   │ │
+│ │ 2 │ 小说B  │运行中│ 3/8  │Mock  │[暂停]   │ │
+│ │ 3 │ 小说C  │暂停  │ 0/5  │GPT-4o│[恢复][删除]│ │
+│ └───┴────────┴──────┴───────┴──────┴─────────┘ │
+│                                                 │
+│ 双击任务行 → 弹出任务详情弹窗                     │
+│ [+ 新建] → 弹出新建任务弹窗                      │
+└─────────────────────────────────────────────────┘
+```
+
+### 8.5 Batch Summary 标签页交互设计
+
+```
+┌─────────────────────────────────────────────────┐
+│ 选择文件: [小说A ▼]                              │
+├─────────────────────────────────────────────────┤
+│ ┌─────────────────────────────────────────────┐ │
+│ │ Batch 0 (chunk 0-19)     任务 #1            │ │
+│ │ 本批次摘要：本章讲述了主角初入修仙世界...     │ │
+│ └─────────────────────────────────────────────┘ │
+│ ┌─────────────────────────────────────────────┐ │
+│ │ Batch 1 (chunk 20-39)    任务 #1            │ │
+│ │ 本批次摘要：主角在门派中遇到第一个对手...     │ │
+│ └─────────────────────────────────────────────┘ │
+│ ┌─────────────────────────────────────────────┐ │
+│ │ Batch 2 (chunk 40-59)    任务 #2            │ │
+│ │ 本批次摘要：经过一番波折，主角成功突破...      │ │
+│ └─────────────────────────────────────────────┘ │
+│                                                 │
+│ 双击摘要块 → 弹出详情弹窗（完整字段）             │
+│ 双击弹窗外部 / 关闭按钮 → 关闭弹窗               │
+│ 详情弹窗中双击任务链接 → 跳转到该任务             │
+└─────────────────────────────────────────────────┘
+```
 
 ## 9. 通信架构
 
@@ -511,10 +616,16 @@ novelplot.db
 
 3. **内容哈希去重**: 文本上传时计算 SHA-256 哈希，相同内容不重复存储。
 
-4. **版本化引用**: 任务绑定特定版本的提示词、参数和模型路由，确保可追溯性。
+4. **版本化引用**: 任务绑定特定版本的提示词、参数和模型路由，确保可追溯性。参数版本创建后配置不可变，只能修改名称。
 
 5. **批量持久化**: 每个批次完成后立即写入数据库，支持任务随时中断和恢复。
 
 6. **供应商抽象**: LLM 供应商通过 trait 抽象，新增供应商只需实现 `LlmProvider` trait。
 
 7. **Mock 验证管线**: 内置 mock 适配器用于验证任务恢复、血缘追踪和导出逻辑，无需真实 API key 即可测试。
+
+8. **制品级联删除**: 删除任务时级联删除所有关联制品，但保留输入文件，确保文件库数据完整性。
+
+9. **章节规则可配置**: 章节识别规则以正则表达式形式存储在参数版本中，支持用户增删，默认预置 6 条常用规则。
+
+10. **按任务类型区分默认**: 模型默认配置区分 `batch_summary` 和 `state_delta` 两种任务类型，支持不同任务使用不同默认模型。

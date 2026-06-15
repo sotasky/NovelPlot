@@ -1,4 +1,4 @@
-use std::time::Instant;
+﻿use std::time::Instant;
 
 use anyhow::Context;
 use chrono::Utc;
@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub async fn run_job(state: AppState, job_id: i64) {
-    if let Err(err) = run_job_inner(&state, job_id).await {
+    if let Err(err) = run_job_inner(state.clone(), job_id).await {
         let message = err.to_string();
         tracing::error!(job_id, error = %message, "job failed");
         let _ = sqlx::query(
@@ -28,7 +28,7 @@ pub async fn run_job(state: AppState, job_id: i64) {
     }
 }
 
-async fn run_job_inner(state: &AppState, job_id: i64) -> anyhow::Result<()> {
+async fn run_job_inner(state: AppState, job_id: i64) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE jobs SET status = 'running', current_error = NULL, updated_at = datetime('now') WHERE id = ?",
     )
@@ -97,6 +97,8 @@ async fn run_job_inner(state: &AppState, job_id: i64) -> anyhow::Result<()> {
     .execute(&state.pool)
     .await?;
 
+    // Collect pending batches (skip already-completed ones, check for cancellation)
+    let mut pending_batches: Vec<(i64, Vec<NewChunk>)> = Vec::new();
     for (batch_index, batch_chunks) in batches.into_iter().enumerate() {
         if !is_job_running(&state.pool, job_id).await? {
             insert_event(
@@ -108,29 +110,72 @@ async fn run_job_inner(state: &AppState, job_id: i64) -> anyhow::Result<()> {
             .await?;
             return Ok(());
         }
-
         let batch_index = batch_index as i64;
         if batch_exists(&state.pool, job_id, batch_index).await? {
-            update_progress(&state.pool, job_id).await?;
             continue;
         }
+        pending_batches.push((batch_index, batch_chunks));
+    }
 
-        process_batch(
-            state,
-            job_id,
-            text_id,
-            prompt_version_id,
-            parameter_version_id,
-            model_route_id,
-            batch_index,
-            config.schema_version,
-            &prompt_content,
-            &system_prompt,
-            &user_prompt,
-            batch_chunks,
-        )
-        .await?;
-        update_progress(&state.pool, job_id).await?;
+    // Spawn all pending batches concurrently, limited by global semaphore
+    if !pending_batches.is_empty() {
+        let semaphore = state.batch_semaphore.clone();
+        let mut handles = Vec::with_capacity(pending_batches.len());
+
+        for (batch_index, batch_chunks) in pending_batches {
+            let permit = semaphore.clone().acquire_owned().await
+                .context("semaphore closed")?;
+            let batch_state = state.clone();
+            let prompt_clone = prompt_content.clone();
+            let sys_clone = system_prompt.clone();
+            let usr_clone = user_prompt.clone();
+
+            let handle = tokio::spawn(async move {
+                let _permit = permit; // held until task completes
+                let result = process_batch(
+                    batch_state,
+                    job_id,
+                    text_id,
+                    prompt_version_id,
+                    parameter_version_id,
+                    model_route_id,
+                    batch_index,
+                    config.schema_version,
+                    prompt_clone,
+                    sys_clone,
+                    usr_clone,
+                    batch_chunks,
+                ).await;
+                if let Err(err) = &result {
+                    tracing::error!(job_id, batch_index, error = %err, "batch failed");
+                }
+                result
+            });
+            handles.push(handle);
+        }
+
+        // Wait for all batches; if any fail, propagate the first error
+        let mut first_error: Option<anyhow::Error> = None;
+        for handle in handles {
+            match handle.await {
+                Ok(Ok(())) => {
+                    update_progress(&state.pool, job_id).await?;
+                }
+                Ok(Err(err)) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(anyhow::anyhow!("batch task panicked: {e}"));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
+        }
     }
 
     sqlx::query(
@@ -221,7 +266,7 @@ fn make_batches(chunks: &[NewChunk], batch_size: usize) -> Vec<Vec<NewChunk>> {
 
 #[allow(clippy::too_many_arguments)]
 async fn process_batch(
-    state: &AppState,
+    state: AppState,
     job_id: i64,
     text_id: i64,
     prompt_version_id: i64,
@@ -229,9 +274,9 @@ async fn process_batch(
     model_route_id: i64,
     batch_index: i64,
     schema_version: i64,
-    prompt: &str,
-    system_prompt: &str,
-    user_prompt: &str,
+    prompt: String,
+    system_prompt: String,
+    user_prompt: String,
     chunks: Vec<NewChunk>,
 ) -> anyhow::Result<()> {
     let first_chunk = chunks.first().context("empty batch")?.chunk_index;
@@ -264,11 +309,11 @@ async fn process_batch(
             model_route_id,
             batch_index,
             schema_version,
-            system_prompt: system_prompt.to_string(),
+            system_prompt: system_prompt,
             user_prompt: if user_prompt.trim().is_empty() {
-                prompt.to_string()
+                prompt
             } else {
-                user_prompt.to_string()
+                user_prompt
             },
             chunks,
         })
