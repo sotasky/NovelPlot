@@ -1,4 +1,4 @@
-:root {
+﻿:root {
   color: #1f2933;
   background: #f4f6f5;
   font-family:
@@ -572,6 +572,123 @@ pre {
   text-align: center;
 }
 
+
+/* Provider split layout */
+.providers-layout {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.providers-left {
+  border: 1px solid #d8dee3;
+  border-radius: 8px;
+  background: #ffffff;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 80vh;
+  overflow: hidden;
+}
+
+.providers-left h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.providers-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid #d8dee3;
+  border-radius: 6px;
+  background: #f7f8fa;
+}
+
+.providers-search input {
+  border: none;
+  background: transparent;
+  outline: none;
+  flex: 1;
+  font-size: 13px;
+}
+
+.providers-search svg {
+  color: #6b7280;
+  flex-shrink: 0;
+}
+
+.providers-check-all {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+  border-bottom: 1px solid #edf0f2;
+  padding-bottom: 6px;
+}
+
+.providers-check-all input {
+  width: auto;
+}
+
+.providers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.providers-list-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  font-size: 13px;
+  user-select: none;
+}
+
+.providers-list-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.providers-list-item:hover {
+  background: #f0f2f5;
+}
+
+.providers-list-item input {
+  width: auto;
+  flex-shrink: 0;
+}
+
+/* Default button color states */
+.btn-default-active {
+  background: #16a34a;
+  color: #fff;
+  border-color: #16a34a;
+  cursor: default;
+}
+
+.btn-default-active:hover {
+  background: #16a34a;
+  color: #fff;
+}
+
+.providers-right {
+  min-width: 0;
+}
+
 @media (max-width: 920px) {
   .app-shell {
     grid-template-columns: 1fr;
@@ -607,6 +724,10 @@ pre {
 
   .metric-row,
   .lineage-grid,
+  .providers-layout {
+    grid-template-columns: 1fr;
+  }
+
   .form-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

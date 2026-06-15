@@ -1,4 +1,4 @@
-import React from "react";
+﻿import React from "react";
 import ReactDOM from "react-dom/client";
 import {
   Archive,
@@ -16,6 +16,7 @@ import {
   Save,
   Settings2,
   ScrollText,
+  Search,
   Trash2,
   Upload,
   X,
@@ -375,6 +376,7 @@ function App() {
 }
 
 function TextsView({ texts, onUploaded }: { texts: TextItem[]; onUploaded: () => Promise<void> }) {
+  const [showUpload, setShowUpload] = React.useState(false);
   const [file, setFile] = React.useState<File | null>(null);
   const [title, setTitle] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -391,6 +393,8 @@ function TextsView({ texts, onUploaded }: { texts: TextItem[]; onUploaded: () =>
       await api("/api/texts", { method: "POST", body });
       setFile(null);
       setTitle("");
+      setError("");
+      setShowUpload(false);
       await onUploaded();
     } catch (uploadError) {
       setError(uploadError instanceof Error ? uploadError.message : "上传失败");
@@ -400,50 +404,78 @@ function TextsView({ texts, onUploaded }: { texts: TextItem[]; onUploaded: () =>
   };
 
   return (
-    <section className="workspace-grid">
-      <div className="panel">
+    <section className="task-page">
+      <div className="panel task-list-panel">
         <div className="panel-heading">
-          <h2>上传 TXT</h2>
-          <Upload size={18} />
+          <h2>文本库</h2>
+          <button className="primary" onClick={() => { setShowUpload(true); setError(""); }}>
+            <Upload size={16} />
+            <span>上传</span>
+          </button>
         </div>
-        <label>
-          文件
-          <input type="file" accept=".txt,text/plain" onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
-        </label>
-        <label>
-          标题
-          <input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="默认使用文件名" />
-        </label>
-        <button className="primary" disabled={!file || busy} onClick={upload}>
-          <Upload size={16} />
-          <span>{busy ? "上传中" : "上传"}</span>
-        </button>
-        {error && <p className="error-text">{error}</p>}
-      </div>
-      <TablePanel title="已上传文本">
-        <table>
-          <thead>
-            <tr>
-              <th>ID</th>
-              <th>标题</th>
-              <th>文件</th>
-              <th>字符数</th>
-              <th>哈希</th>
-            </tr>
-          </thead>
-          <tbody>
-            {texts.map((text) => (
-              <tr key={text.id}>
-                <td>{text.id}</td>
-                <td>{text.title}</td>
-                <td>{text.original_filename}</td>
-                <td>{text.char_count.toLocaleString()}</td>
-                <td className="mono">{text.content_hash.slice(0, 12)}</td>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>标题</th>
+                <th>文件</th>
+                <th>字符数</th>
+                <th>哈希</th>
+                <th>上传时间</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </TablePanel>
+            </thead>
+            <tbody>
+              {texts.map((text) => (
+                <tr key={text.id}>
+                  <td>{text.id}</td>
+                  <td>{text.title}</td>
+                  <td>{text.original_filename}</td>
+                  <td>{text.char_count.toLocaleString()}</td>
+                  <td className="mono">{text.content_hash.slice(0, 12)}</td>
+                  <td>{text.created_at.slice(0, 19).replace("T", " ")}</td>
+                </tr>
+              ))}
+              {texts.length === 0 && (
+                <tr>
+                  <td colSpan={6} style={{ textAlign: "center", color: "#999", padding: "24px" }}>
+                    暂无文本，点击右上角"上传"添加
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {showUpload && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal-panel">
+            <div className="panel-heading">
+              <h2>上传 TXT</h2>
+              <button className="icon-button" onClick={() => setShowUpload(false)} title="关闭">
+                <X size={18} />
+              </button>
+            </div>
+            <label>
+              文件
+              <input type="file" accept=".txt,text/plain" onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
+            </label>
+            <label>
+              标题
+              <input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="默认使用文件名" />
+            </label>
+            {error && <p className="error-text">{error}</p>}
+            <div className="button-row">
+              <button onClick={() => setShowUpload(false)}>取消</button>
+              <button className="primary" disabled={!file || busy} onClick={upload}>
+                <Upload size={16} />
+                <span>{busy ? "上传中" : "上传"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
@@ -963,6 +995,52 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
   const [providerChoice, setProviderChoice] = React.useState(NEW_PROVIDER_VALUE);
   const isCreatingProvider = providerChoice === NEW_PROVIDER_VALUE;
 
+  const [selectedProviderIds, setSelectedProviderIds] = React.useState<Set<number>>(() => new Set(providers.map((p) => p.id)));
+  const [providerSearch, setProviderSearch] = React.useState("");
+
+  React.useEffect(() => {
+    setSelectedProviderIds((prev) => {
+      const next = new Set(prev);
+      for (const p of providers) {
+        if (!next.has(p.id)) next.add(p.id);
+      }
+      const validIds = new Set(providers.map((p) => p.id));
+      for (const id of next) {
+        if (!validIds.has(id)) next.delete(id);
+      }
+      return next;
+    });
+  }, [providers]);
+
+  const filteredProviders = providers.filter(
+    (p) => p.name.toLowerCase().includes(providerSearch.toLowerCase())
+  );
+
+  const allSelected = filteredProviders.length > 0 && filteredProviders.every((p) => selectedProviderIds.has(p.id));
+
+  const toggleAll = () => {
+    setSelectedProviderIds((prev) => {
+      const next = new Set(prev);
+      if (allSelected) {
+        for (const p of filteredProviders) next.delete(p.id);
+      } else {
+        for (const p of filteredProviders) next.add(p.id);
+      }
+      return next;
+    });
+  };
+
+  const toggleProvider = (id: number) => {
+    setSelectedProviderIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const visibleProviders = providers.filter((p) => selectedProviderIds.has(p.id));
+
   const createProvider = async () => {
     await api("/api/llm-providers", {
       method: "POST",
@@ -1044,109 +1122,124 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
 
   return (
     <section className="task-page">
-      <div className="panel task-list-panel">
-        <div className="panel-heading">
-          <h2>模型配置</h2>
-          <button className="primary" onClick={() => setShowCreate(true)}>
-            <Plus size={16} />
-            <span>新建</span>
-          </button>
+      <div className="providers-layout">
+        {/* Left: provider list */}
+        <div className="providers-left">
+          <h3>厂商</h3>
+          <div className="providers-search">
+            <Search size={14} />
+            <input
+              placeholder="搜索厂商..."
+              value={providerSearch}
+              onChange={(e) => setProviderSearch(e.target.value)}
+            />
+          </div>
+          <label className="providers-check-all">
+            <input
+              type="checkbox"
+              checked={allSelected}
+              ref={(el) => { if (el) el.indeterminate = !allSelected && filteredProviders.some((p) => selectedProviderIds.has(p.id)); }}
+              onChange={toggleAll}
+            />
+            全选 / 全不选
+          </label>
+          <div className="providers-list">
+            {filteredProviders.map((provider) => (
+              <div key={provider.id} className="providers-list-item">
+                <input
+                  type="checkbox"
+                  checked={selectedProviderIds.has(provider.id)}
+                  onChange={() => toggleProvider(provider.id)}
+                />
+                <span className="providers-list-name">{provider.name}</span>
+                <button className="compact" style={{ padding: "1px 6px", fontSize: 11 }} onClick={() => updateProvider(provider, !provider.enabled)}>
+                  {provider.enabled ? "禁用" : "启用"}
+                </button>
+                <button className="danger compact" style={{ padding: "1px 6px", fontSize: 11 }} onClick={() => {
+                  if (window.confirm(`确定删除厂商 "${provider.name}"？该厂商下的所有模型配置会被一并删除，历史任务记录不受影响。`)) {
+                    removeProvider(provider);
+                  }
+                }}>
+                  <Trash2 size={12} />
+                </button>
+              </div>
+            ))}
+            {filteredProviders.length === 0 && (
+              <span style={{ fontSize: 13, color: "#999", padding: "4px 6px" }}>无匹配厂商</span>
+            )}
+          </div>
         </div>
-        <table>
-          <thead>
-            <tr>
-              <th>厂商</th>
-              <th>Base URL</th>
-              <th>Key</th>
-              <th>模型</th>
-              <th>Route</th>
-              <th>状态</th>
-              <th>默认</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {providers.flatMap((provider) =>
-              provider.models.length === 0
-                ? [(
-                    <tr key={`provider-${provider.id}`}>
-                      <td>{provider.name}</td>
-                      <td>{provider.base_url}</td>
-                      <td>{provider.api_key_set ? "已设置" : "未设置"}</td>
-                      <td>-</td>
-                      <td>-</td>
-                      <td><span className={`status ${provider.enabled ? "running" : "paused"}`}>厂商{provider.enabled ? "启用" : "禁用"}</span></td>
-                      <td>-</td>
-                      <td>
-                        <div className="button-row">
-                          <button className="compact" onClick={() => updateProvider(provider, !provider.enabled)}>
-                            {provider.enabled ? "禁用厂商" : "启用厂商"}
-                          </button>
-                          <button className="danger compact" onClick={() => removeProvider(provider)}>
-                            <Trash2 size={14} />
-                            <span>删除厂商</span>
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  )]
-                : provider.models.map((model) => (
+
+        {/* Right: model table */}
+        <div className="panel providers-right">
+          <div className="panel-heading">
+            <h2>模型列表</h2>
+            <button className="primary" onClick={() => setShowCreate(true)}>
+              <Plus size={16} />
+              <span>新建</span>
+            </button>
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>厂商</th>
+                  <th>模型</th>
+                  <th>摘要默认</th>
+                  <th>状态默认</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleProviders.flatMap((provider) =>
+                  provider.models.map((model) => (
                     <tr key={model.id}>
                       <td>{provider.name}</td>
-                      <td>{provider.base_url}</td>
-                      <td>{provider.api_key_set ? "已设置" : "未设置"}</td>
                       <td>{model.model_id} / {model.max_tokens}</td>
-                      <td>{model.route_label ?? "-"}</td>
                       <td>
-                        <div className="status-stack">
-                          <span className={`status ${provider.enabled ? "running" : "paused"}`}>厂商{provider.enabled ? "启用" : "禁用"}</span>
-                          <span className={`status ${model.enabled ? "running" : "paused"}`}>模型{model.enabled ? "启用" : "禁用"}</span>
-                        </div>
+                        <button
+                          className={`compact ${model.default_batch_summary ? "btn-default-active" : ""}`}
+                          disabled={!provider.enabled || model.default_batch_summary}
+                          onClick={() => setDefaultModel(model, "batch_summary")}
+                        >
+                          {model.default_batch_summary ? "默认" : "设为默认"}
+                        </button>
                       </td>
                       <td>
-                        <div className="status-stack">
-                          {model.default_batch_summary && <span className="status completed">摘要默认</span>}
-                          {model.default_state_delta && <span className="status completed">状态默认</span>}
-                          {!model.default_batch_summary && !model.default_state_delta && "-"}
-                        </div>
+                        <button
+                          className={`compact ${model.default_state_delta ? "btn-default-active" : ""}`}
+                          disabled={!provider.enabled || model.default_state_delta}
+                          onClick={() => setDefaultModel(model, "state_delta")}
+                        >
+                          {model.default_state_delta ? "默认" : "设为默认"}
+                        </button>
                       </td>
                       <td>
-                        <div className="button-row">
-                          <button className="compact" onClick={() => updateProvider(provider, !provider.enabled)}>
-                            {provider.enabled ? "禁用厂商" : "启用厂商"}
-                          </button>
-                          <button className="compact" onClick={() => toggleModel(model)}>
-                            {model.enabled ? "禁用模型" : "启用模型"}
-                          </button>
-                          <button
-                            className="compact"
-                            disabled={!provider.enabled || !model.enabled || model.default_batch_summary}
-                            onClick={() => setDefaultModel(model, "batch_summary")}
-                          >
-                            设为摘要默认
-                          </button>
-                          <button
-                            className="compact"
-                            disabled={!provider.enabled || !model.enabled || model.default_state_delta}
-                            onClick={() => setDefaultModel(model, "state_delta")}
-                          >
-                            设为状态默认
-                          </button>
-                          <button className="danger compact" onClick={() => removeModel(model)}>
-                            <Trash2 size={14} />
-                            <span>删除模型</span>
-                          </button>
-                          <button className="danger compact" onClick={() => removeProvider(provider)}>
-                            <Trash2 size={14} />
-                            <span>删除厂商</span>
-                          </button>
-                        </div>
+                        <button className="danger compact" onClick={() => removeModel(model)}>
+                          删除
+                        </button>
                       </td>
                     </tr>
                   )),
-            )}
-          </tbody>
-        </table>
+                )}
+                {visibleProviders.length === 0 && (
+                  <tr>
+                    <td colSpan={5} style={{ textAlign: "center", color: "#999", padding: "24px" }}>
+                      请在左侧选择要查看的厂商
+                    </td>
+                  </tr>
+                )}
+                {visibleProviders.length > 0 && visibleProviders.every((p) => p.models.length === 0) && (
+                  <tr>
+                    <td colSpan={5} style={{ textAlign: "center", color: "#999", padding: "24px" }}>
+                      选中的厂商暂无模型，请点击上方"新建"添加
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
       </div>
 
       {showCreate && (

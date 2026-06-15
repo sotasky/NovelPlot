@@ -1,0 +1,353 @@
+function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[]; onChanged: () => Promise<void> }) {
+  const NEW_PROVIDER_VALUE = "__new_provider__";
+  const [showCreate, setShowCreate] = React.useState(false);
+  const [name, setName] = React.useState("");
+  const [baseUrl, setBaseUrl] = React.useState("https://api.openai.com/v1");
+  const [apiKey, setApiKey] = React.useState("");
+  const [modelId, setModelId] = React.useState("gpt-4.1-mini");
+  const [maxTokens, setMaxTokens] = React.useState(4096);
+  const [providerChoice, setProviderChoice] = React.useState(NEW_PROVIDER_VALUE);
+  const isCreatingProvider = providerChoice === NEW_PROVIDER_VALUE;
+
+  const [selectedProviderIds, setSelectedProviderIds] = React.useState<Set<number>>(() => new Set(providers.map((p) => p.id)));
+  const [providerSearch, setProviderSearch] = React.useState("");
+
+  React.useEffect(() => {
+    setSelectedProviderIds((prev) => {
+      const next = new Set(prev);
+      for (const p of providers) {
+        if (!next.has(p.id)) next.add(p.id);
+      }
+      const validIds = new Set(providers.map((p) => p.id));
+      for (const id of next) {
+        if (!validIds.has(id)) next.delete(id);
+      }
+      return next;
+    });
+  }, [providers]);
+
+  const filteredProviders = providers.filter(
+    (p) => p.name.toLowerCase().includes(providerSearch.toLowerCase())
+  );
+
+  const allSelected = filteredProviders.length > 0 && filteredProviders.every((p) => selectedProviderIds.has(p.id));
+
+  const toggleAll = () => {
+    setSelectedProviderIds((prev) => {
+      const next = new Set(prev);
+      if (allSelected) {
+        for (const p of filteredProviders) next.delete(p.id);
+      } else {
+        for (const p of filteredProviders) next.add(p.id);
+      }
+      return next;
+    });
+  };
+
+  const toggleProvider = (id: number) => {
+    setSelectedProviderIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const visibleProviders = providers.filter((p) => selectedProviderIds.has(p.id));
+
+  const createProvider = async () => {
+    await api("/api/llm-providers", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        base_url: baseUrl,
+        api_key: apiKey,
+        enabled: true,
+        models: [{ model_id: modelId, max_tokens: maxTokens, enabled: true }],
+      }),
+    });
+    setName("");
+    setApiKey("");
+    setShowCreate(false);
+    await onChanged();
+  };
+
+  const updateProvider = async (provider: LlmProviderConfig, enabled = provider.enabled) => {
+    await api(`/api/llm-providers/${provider.id}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        name: provider.name,
+        base_url: provider.base_url,
+        enabled,
+      }),
+    });
+    await onChanged();
+  };
+
+  const addModel = async () => {
+    if (isCreatingProvider) {
+      await createProvider();
+      return;
+    }
+    await api(`/api/llm-providers/${providerChoice}/models`, {
+      method: "POST",
+      body: JSON.stringify({ model_id: modelId, max_tokens: maxTokens, enabled: true }),
+    });
+    setShowCreate(false);
+    await onChanged();
+  };
+
+  const toggleModel = async (model: LlmModelConfig) => {
+    await api(`/api/llm-models/${model.id}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        model_id: model.model_id,
+        max_tokens: model.max_tokens,
+        enabled: !model.enabled,
+      }),
+    });
+    await onChanged();
+  };
+
+  const setDefaultModel = async (model: LlmModelConfig, taskKind: "batch_summary" | "state_delta") => {
+    await api(`/api/llm-models/${model.id}/default`, {
+      method: "POST",
+      body: JSON.stringify({ task_kind: taskKind }),
+    });
+    await onChanged();
+  };
+
+  const removeModel = async (model: LlmModelConfig) => {
+    const ok = window.confirm(`删除模型 ${"${model.model_id}"}？历史任务记录会保留，但这个模型配置会从列表中移除。`);
+    if (!ok) return;
+    await api(`/api/llm-models/${model.id}`, { method: "DELETE" });
+    await onChanged();
+  };
+
+  const removeProvider = async (provider: LlmProviderConfig) => {
+    const ok = window.confirm(`删除厂商 ${"${provider.name}"}？该厂商下的模型配置会一起删除，历史任务和输入文件不会删除。`);
+    if (!ok) return;
+    await api(`/api/llm-providers/${provider.id}`, { method: "DELETE" });
+    if (providerChoice === String(provider.id)) {
+      setProviderChoice(NEW_PROVIDER_VALUE);
+    }
+    await onChanged();
+  };
+
+  return (
+    <section className="task-page">
+      <div className="providers-layout">
+        {/* Left: provider list */}
+        <div className="providers-left">
+          <h3>厂商</h3>
+          <div className="providers-search">
+            <Search size={14} />
+            <input
+              placeholder="搜索厂商..."
+              value={providerSearch}
+              onChange={(e) => setProviderSearch(e.target.value)}
+            />
+          </div>
+          <label className="providers-check-all">
+            <input
+              type="checkbox"
+              checked={allSelected}
+              ref={(el) => { if (el) el.indeterminate = !allSelected && filteredProviders.some((p) => selectedProviderIds.has(p.id)); }}
+              onChange={toggleAll}
+            />
+            全选 / 全不选
+          </label>
+          <div className="providers-list">
+            {filteredProviders.map((provider) => (
+              <label key={provider.id} className="providers-list-item">
+                <input
+                  type="checkbox"
+                  checked={selectedProviderIds.has(provider.id)}
+                  onChange={() => toggleProvider(provider.id)}
+                />
+                <span>{provider.name}</span>
+              </label>
+            ))}
+            {filteredProviders.length === 0 && (
+              <span style={{ fontSize: 13, color: "#999", padding: "4px 6px" }}>无匹配厂商</span>
+            )}
+          </div>
+        </div>
+
+        {/* Right: model table */}
+        <div className="panel providers-right">
+          <div className="panel-heading">
+            <h2>模型列表</h2>
+            <button className="primary" onClick={() => setShowCreate(true)}>
+              <Plus size={16} />
+              <span>新建</span>
+            </button>
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>厂商</th>
+                  <th>Base URL</th>
+                  <th>Key</th>
+                  <th>模型</th>
+                  <th>Route</th>
+                  <th>状态</th>
+                  <th>默认</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleProviders.flatMap((provider) =>
+                  provider.models.length === 0
+                    ? [(
+                        <tr key={`provider-${provider.id}`}>
+                          <td>{provider.name}</td>
+                          <td>{provider.base_url}</td>
+                          <td>{provider.api_key_set ? "已设置" : "未设置"}</td>
+                          <td>-</td>
+                          <td>-</td>
+                          <td><span className={`status ${provider.enabled ? "running" : "paused"}`}>厂商{provider.enabled ? "启用" : "禁用"}</span></td>
+                          <td>-</td>
+                          <td>
+                            <div className="button-row">
+                              <button className="compact" onClick={() => updateProvider(provider, !provider.enabled)}>
+                                {provider.enabled ? "禁用厂商" : "启用厂商"}
+                              </button>
+                              <button className="danger compact" onClick={() => removeProvider(provider)}>
+                                <Trash2 size={14} />
+                                <span>删除厂商</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      )]
+                    : provider.models.map((model) => (
+                        <tr key={model.id}>
+                          <td>{provider.name}</td>
+                          <td>{provider.base_url}</td>
+                          <td>{provider.api_key_set ? "已设置" : "未设置"}</td>
+                          <td>{model.model_id} / {model.max_tokens}</td>
+                          <td>{model.route_label ?? "-"}</td>
+                          <td>
+                            <div className="status-stack">
+                              <span className={`status ${provider.enabled ? "running" : "paused"}`}>厂商{provider.enabled ? "启用" : "禁用"}</span>
+                              <span className={`status ${model.enabled ? "running" : "paused"}`}>模型{model.enabled ? "启用" : "禁用"}</span>
+                            </div>
+                          </td>
+                          <td>
+                            <div className="status-stack">
+                              {model.default_batch_summary && <span className="status completed">摘要默认</span>}
+                              {model.default_state_delta && <span className="status completed">状态默认</span>}
+                              {!model.default_batch_summary && !model.default_state_delta && "-"}
+                            </div>
+                          </td>
+                          <td>
+                            <div className="button-row">
+                              <button className="compact" onClick={() => updateProvider(provider, !provider.enabled)}>
+                                {provider.enabled ? "禁用厂商" : "启用厂商"}
+                              </button>
+                              <button className="compact" onClick={() => toggleModel(model)}>
+                                {model.enabled ? "禁用模型" : "启用模型"}
+                              </button>
+                              <button
+                                className="compact"
+                                disabled={!provider.enabled || !model.enabled || model.default_batch_summary}
+                                onClick={() => setDefaultModel(model, "batch_summary")}
+                              >
+                                设为摘要默认
+                              </button>
+                              <button
+                                className="compact"
+                                disabled={!provider.enabled || !model.enabled || model.default_state_delta}
+                                onClick={() => setDefaultModel(model, "state_delta")}
+                              >
+                                设为状态默认
+                              </button>
+                              <button className="danger compact" onClick={() => removeModel(model)}>
+                                <Trash2 size={14} />
+                                <span>删除模型</span>
+                              </button>
+                              <button className="danger compact" onClick={() => removeProvider(provider)}>
+                                <Trash2 size={14} />
+                                <span>删除厂商</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      )),
+                )}
+                {visibleProviders.length === 0 && (
+                  <tr>
+                    <td colSpan={8} style={{ textAlign: "center", color: "#999", padding: "24px" }}>
+                      请在左侧选择要查看的厂商
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {showCreate && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal-panel">
+            <div className="panel-heading">
+              <h2>新增模型</h2>
+              <button className="icon-button" onClick={() => setShowCreate(false)} title="关闭">
+                <X size={18} />
+              </button>
+            </div>
+            <label>
+              厂商
+              <select value={providerChoice} onChange={(event) => setProviderChoice(event.target.value)}>
+                <option value={NEW_PROVIDER_VALUE}>新建厂商</option>
+                {providers.map((provider) => (
+                  <option key={provider.id} value={provider.id}>
+                    {provider.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {isCreatingProvider && (
+              <>
+                <label>
+                  厂商名称
+                  <input value={name} onChange={(event) => setName(event.target.value)} placeholder="OpenAI / OpenRouter / Local Proxy" />
+                </label>
+                <label>
+                  Base URL
+                  <input value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} />
+                </label>
+                <label>
+                  API Key
+                  <input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} />
+                </label>
+              </>
+            )}
+            <label>
+              模型 ID
+              <input value={modelId} onChange={(event) => setModelId(event.target.value)} />
+            </label>
+            <label>
+              Max Tokens
+              <input type="number" min={1} value={maxTokens} onChange={(event) => setMaxTokens(Number(event.target.value))} />
+            </label>
+            <div className="button-row">
+              <button onClick={() => setShowCreate(false)}>取消</button>
+              <button
+                className="primary"
+                disabled={!modelId || (isCreatingProvider && (!name || !baseUrl || !apiKey))}
+                onClick={addModel}
+              >
+                <Save size={16} />
+                <span>{isCreatingProvider ? "保存厂商和模型" : "添加模型"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
