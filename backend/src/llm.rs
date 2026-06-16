@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
 
-use crate::chunking::NewChunk;
+use crate::chunking::{count_input_tokens, NewChunk};
 
 #[derive(Debug, Clone)]
 pub struct LlmBatchRequest {
@@ -148,7 +148,7 @@ impl MockLlmProvider {
                 &request.user_prompt,
                 &request.chunks,
             ),
-            completion_tokens: (raw_response.chars().count() as f64 / 1.8).ceil() as i64,
+            completion_tokens: count_input_tokens(&raw_response),
             content,
             raw_response,
         })
@@ -252,7 +252,7 @@ async fn summarize_openai_compatible(
         }),
         completion_tokens: usage["completion_tokens"]
             .as_i64()
-            .unwrap_or_else(|| (content_text.chars().count() as f64 / 1.8).ceil() as i64),
+            .unwrap_or_else(|| count_input_tokens(content_text)),
     })
 }
 
@@ -275,12 +275,9 @@ fn render_user_prompt(user_prompt: &str, chunks: &[NewChunk]) -> String {
 }
 
 fn estimate_prompt_tokens(system_prompt: &str, user_prompt: &str, chunks: &[NewChunk]) -> i64 {
-    let prompt_chars = system_prompt.chars().count() + user_prompt.chars().count();
-    let chunk_chars: usize = chunks
-        .iter()
-        .map(|chunk| chunk.content.chars().count())
-        .sum();
-    (((prompt_chars + chunk_chars) as f64) / 1.8).ceil() as i64
+    count_input_tokens(system_prompt)
+        + count_input_tokens(user_prompt)
+        + chunks.iter().map(|chunk| chunk.token_count).sum::<i64>()
 }
 
 fn redact_api_key(text: String) -> String {

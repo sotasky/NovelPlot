@@ -8,6 +8,37 @@ pub struct ChapterRuleConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplitConfig {
+    pub chunk_size_chars: usize,
+    pub chunk_overlap_chars: usize,
+    pub chapter_rules: ChapterRuleConfig,
+}
+
+impl Default for SplitConfig {
+    fn default() -> Self {
+        Self {
+            chunk_size_chars: 4000,
+            chunk_overlap_chars: 0,
+            chapter_rules: ChapterRuleConfig {
+                enabled: true,
+                patterns: default_chapter_patterns(),
+            },
+        }
+    }
+}
+
+fn default_chapter_patterns() -> Vec<String> {
+    vec![
+        r"第[零一二三四五六七八九十百千万\d]+章".to_string(),
+        r"第[零一二三四五六七八九十百千万\d]+节".to_string(),
+        r"Chapter\s+\d+".to_string(),
+        r"CHAPTER\s+\d+".to_string(),
+        "开篇".to_string(),
+        "开头".to_string(),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetryConfig {
     pub max_request_retries: u32,
     pub max_json_retries: u32,
@@ -83,6 +114,16 @@ impl Default for ParameterConfig {
     }
 }
 
+impl From<&ParameterConfig> for SplitConfig {
+    fn from(value: &ParameterConfig) -> Self {
+        Self {
+            chunk_size_chars: value.chunk_target_chars,
+            chunk_overlap_chars: value.chunk_overlap_chars,
+            chapter_rules: value.chapter_rules.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TextListItem {
     pub id: i64,
@@ -104,7 +145,37 @@ pub struct TextDetail {
     #[serde(flatten)]
     pub item: TextListItem,
     pub notes: String,
-    pub chunk_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChapterRuleView {
+    pub id: i64,
+    pub name: String,
+    pub pattern: String,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SplitChunkView {
+    pub id: i64,
+    pub chunk_index: i64,
+    pub start_char: i64,
+    pub end_char: i64,
+    pub char_count: i64,
+    pub token_count: i64,
+    pub chapter_hint: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SplitPreviewResponse {
+    pub chunks: Vec<SplitChunkView>,
+    pub total: i64,
+    pub page: u32,
+    pub page_size: u32,
+    pub config: SplitConfig,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -158,6 +229,8 @@ pub struct JobView {
     pub completed_batches: i64,
     pub total_state_updates: i64,
     pub completed_state_updates: i64,
+    pub input_token_limit: i64,
+    pub split_config: SplitConfig,
     pub current_error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -242,6 +315,7 @@ pub struct LlmModelView {
     pub provider_id: i64,
     pub model_id: String,
     pub max_tokens: i64,
+    pub max_context_size: i64,
     pub enabled: bool,
     pub default_batch_summary: bool,
     pub default_state_delta: bool,
@@ -286,6 +360,32 @@ pub struct CreateJobRequest {
     pub prompt_version_id: Option<i64>,
     pub parameter_version_id: Option<i64>,
     pub model_route_id: Option<i64>,
+    pub split_config: Option<SplitConfig>,
+    pub input_token_limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveTextSplitConfigRequest {
+    pub config: SplitConfig,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PreviewSplitRequest {
+    pub config: Option<SplitConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateChapterRuleRequest {
+    pub name: String,
+    pub pattern: String,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateChapterRuleRequest {
+    pub name: String,
+    pub pattern: String,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -309,6 +409,7 @@ pub struct UpdateProviderRequest {
 pub struct CreateModelRequest {
     pub model_id: String,
     pub max_tokens: i64,
+    pub max_context_size: Option<i64>,
     pub enabled: Option<bool>,
 }
 
@@ -316,6 +417,7 @@ pub struct CreateModelRequest {
 pub struct UpdateModelRequest {
     pub model_id: String,
     pub max_tokens: i64,
+    pub max_context_size: Option<i64>,
     pub enabled: bool,
 }
 

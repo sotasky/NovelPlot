@@ -28,8 +28,9 @@ type TextChunk = {
   chunk_index: number;
   start_char: number;
   end_char: number;
+  char_count: number;
+  token_count: number;
   chapter_hint: string;
-  estimated_tokens: number;
   content: string;
 };
 
@@ -38,6 +39,16 @@ type TextChunksResponse = {
   total: number;
   page: number;
   page_size: number;
+  config: SplitConfig;
+};
+
+type ChapterRule = {
+  id: number;
+  name: string;
+  pattern: string;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
 };
 
 type TextItem = {
@@ -105,6 +116,15 @@ type ParameterConfig = {
   };
 };
 
+type SplitConfig = {
+  chunk_size_chars: number;
+  chunk_overlap_chars: number;
+  chapter_rules: {
+    enabled: boolean;
+    patterns: string[];
+  };
+};
+
 type LlmProviderConfig = {
   id: number;
   name: string;
@@ -119,6 +139,7 @@ type LlmModelConfig = {
   provider_id: number;
   model_id: string;
   max_tokens: number;
+  max_context_size: number;
   enabled: boolean;
   default_batch_summary: boolean;
   default_state_delta: boolean;
@@ -140,6 +161,8 @@ type Job = {
   total_batches: number;
   completed_batches: number;
   current_error?: string | null;
+  input_token_limit: number;
+  split_config: SplitConfig;
   updated_at: string;
 };
 
@@ -212,6 +235,22 @@ const defaultConfig: ParameterConfig = {
   },
 };
 
+const defaultSplitConfig: SplitConfig = {
+  chunk_size_chars: 4000,
+  chunk_overlap_chars: 0,
+  chapter_rules: {
+    enabled: true,
+    patterns: [
+      "第[零一二三四五六七八九十百千万\\d]+章",
+      "第[零一二三四五六七八九十百千万\\d]+节",
+      "Chapter\\s+\\d+",
+      "CHAPTER\\s+\\d+",
+      "开篇",
+      "开头",
+    ],
+  },
+};
+
 const fallbackBatchSystemPrompt = `你是中文长篇网文剧情压缩助手。
 目标是降维压缩，而不是结构化扩写。
 只保留会影响后续剧情理解的信息。
@@ -239,6 +278,15 @@ const tabs = [
 
 type TabId = (typeof tabs)[number]["id"];
 
+
+function Overlay({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
+  return (
+    <div className="modal-backdrop" role="presentation" onClick={onClose}>
+      <div onClick={(e) => e.stopPropagation()}>{children}</div>
+    </div>
+  );
+}
+
 function App() {
   const [activeTab, setActiveTab] = React.useState<TabId>("batch");
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false);
@@ -246,6 +294,7 @@ function App() {
   const [prompts, setPrompts] = React.useState<PromptVersion[]>([]);
   const [promptDefaults, setPromptDefaults] = React.useState<PromptVersion[]>([]);
   const [parameters, setParameters] = React.useState<ParameterVersion[]>([]);
+  const [chapterRules, setChapterRules] = React.useState<ChapterRule[]>([]);
   const [providers, setProviders] = React.useState<LlmProviderConfig[]>([]);
   const [jobs, setJobs] = React.useState<Job[]>([]);
   const [selectedJobId, setSelectedJobId] = React.useState<number | null>(null);
@@ -257,11 +306,12 @@ function App() {
   const refreshAll = React.useCallback(async () => {
     setStatus("加载中...");
     function settle<T>(p: Promise<T>) { return p.then((v) => ({ ok: true as const, v })).catch(() => ({ ok: false as const, v: null as T | null })); }
-    const [textsR, promptsR, defaultsR, paramsR, providersR, jobsR] = await Promise.all([
+    const [textsR, promptsR, defaultsR, paramsR, rulesR, providersR, jobsR] = await Promise.all([
       settle(api<TextItem[]>("/api/texts")),
       settle(api<PromptVersion[]>("/api/prompts")),
       settle(api<PromptVersion[]>("/api/prompt-defaults")),
       settle(api<ParameterVersion[]>("/api/parameters")),
+      settle(api<ChapterRule[]>("/api/chapter-rules")),
       settle(api<LlmProviderConfig[]>("/api/llm-providers")),
       settle(api<Job[]>("/api/jobs")),
     ]);
@@ -269,6 +319,7 @@ function App() {
     if (promptsR.ok) setPrompts(promptsR.v);
     if (defaultsR.ok) setPromptDefaults(defaultsR.v);
     if (paramsR.ok) setParameters(paramsR.v);
+    if (rulesR.ok) setChapterRules(rulesR.v);
     if (providersR.ok) setProviders(providersR.v);
     if (jobsR.ok) {
       setJobs(jobsR.v);
@@ -346,13 +397,14 @@ function App() {
 
       <main>
 
-        {activeTab === "texts" && <TextsView texts={texts} onUploaded={refreshAll} />}
+        {activeTab === "texts" && <TextsView texts={texts} chapterRules={chapterRules} onChanged={refreshAll} onUploaded={refreshAll} />}
         {activeTab === "jobs" && (
           <JobsView
             texts={texts}
             prompts={prompts}
             parameters={parameters}
             providers={providers}
+            chapterRules={chapterRules}
             jobs={jobs}
             selectedJob={selectedJob}
             progress={progress}
@@ -387,8 +439,19 @@ function App() {
   );
 }
 
-function TextsView({ texts, onUploaded }: { texts: TextItem[]; onUploaded: () => Promise<void> }) {
+function TextsView({
+  texts,
+  chapterRules,
+  onChanged,
+  onUploaded,
+}: {
+  texts: TextItem[];
+  chapterRules: ChapterRule[];
+  onChanged: () => Promise<void>;
+  onUploaded: () => Promise<void>;
+}) {
   const [showUpload, setShowUpload] = React.useState(false);
+  const [showRules, setShowRules] = React.useState(false);
   const [file, setFile] = React.useState<File | null>(null);
   const [title, setTitle] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -396,21 +459,26 @@ function TextsView({ texts, onUploaded }: { texts: TextItem[]; onUploaded: () =>
   const [showChunks, setShowChunks] = React.useState(false);
   const [selectedTextId, setSelectedTextId] = React.useState<number | null>(null);
   const [selectedTextTitle, setSelectedTextTitle] = React.useState("");
+  const [splitConfig, setSplitConfig] = React.useState<SplitConfig>(defaultSplitConfig);
+  const [newPattern, setNewPattern] = React.useState("");
+  const [addToGlobal, setAddToGlobal] = React.useState(true);
   const [chunks, setChunks] = React.useState<TextChunk[]>([]);
   const [chunksTotal, setChunksTotal] = React.useState(0);
   const [chunksPage, setChunksPage] = React.useState(1);
   const [chunksLoading, setChunksLoading] = React.useState(false);
   const [expandedChunkId, setExpandedChunkId] = React.useState<number | null>(null);
 
-  const loadChunks = async (textId: number, page: number = 1) => {
+  const loadChunks = async (textId: number, page: number = 1, config = splitConfig) => {
     setChunksLoading(true);
     try {
-      const data = await api<TextChunksResponse>(
-        `/api/texts/${textId}/chunks?page=${page}&page_size=50`
-      );
+      const data = await api<TextChunksResponse>(`/api/texts/${textId}/chunks/preview?page=${page}&page_size=50`, {
+        method: "POST",
+        body: JSON.stringify({ config }),
+      });
       setChunks(data.chunks);
       setChunksTotal(data.total);
       setChunksPage(data.page);
+      setSplitConfig(data.config);
     } catch (err) {
       console.error("Failed to load chunks:", err);
     } finally {
@@ -418,11 +486,70 @@ function TextsView({ texts, onUploaded }: { texts: TextItem[]; onUploaded: () =>
     }
   };
 
-  const handleDoubleClick = (text: TextItem) => {
+  const handleDoubleClick = async (text: TextItem) => {
     setSelectedTextId(text.id);
     setSelectedTextTitle(text.title);
     setShowChunks(true);
-    loadChunks(text.id, 1);
+    const config = await api<SplitConfig>(`/api/texts/${text.id}/split-config`);
+    setSplitConfig(config);
+    loadChunks(text.id, 1, config);
+  };
+
+  const patchSplitConfig = (patch: Partial<SplitConfig>) => {
+    setSplitConfig((current) => ({ ...current, ...patch }));
+  };
+
+  const updatePattern = (index: number, value: string) => {
+    patchSplitConfig({
+      chapter_rules: {
+        ...splitConfig.chapter_rules,
+        patterns: splitConfig.chapter_rules.patterns.map((pattern, currentIndex) =>
+          currentIndex === index ? value : pattern,
+        ),
+      },
+    });
+  };
+
+  const removePattern = (index: number) => {
+    patchSplitConfig({
+      chapter_rules: {
+        ...splitConfig.chapter_rules,
+        patterns: splitConfig.chapter_rules.patterns.filter((_, currentIndex) => currentIndex !== index),
+      },
+    });
+  };
+
+  const addTextPattern = async () => {
+    const pattern = newPattern.trim();
+    if (!pattern) return;
+    if (addToGlobal) {
+      await api("/api/chapter-rules", {
+        method: "POST",
+        body: JSON.stringify({ name: pattern.slice(0, 24), pattern, enabled: true }),
+      });
+      await onChanged();
+    }
+    const nextConfig = {
+      ...splitConfig,
+      chapter_rules: {
+        ...splitConfig.chapter_rules,
+        patterns: [...splitConfig.chapter_rules.patterns, pattern],
+      },
+    };
+    setSplitConfig(nextConfig);
+    setNewPattern("");
+    if (selectedTextId) {
+      await saveSplitConfig(nextConfig);
+      await loadChunks(selectedTextId, 1, nextConfig);
+    }
+  };
+
+  const saveSplitConfig = async (config = splitConfig) => {
+    if (!selectedTextId) return;
+    await api(`/api/texts/${selectedTextId}/split-config`, {
+      method: "PUT",
+      body: JSON.stringify({ config }),
+    });
   };
 
   const upload = async () => {
@@ -451,10 +578,16 @@ function TextsView({ texts, onUploaded }: { texts: TextItem[]; onUploaded: () =>
       <div className="panel task-list-panel">
         <div className="panel-heading">
           <h2>文本库</h2>
-          <button className="primary" onClick={() => { setShowUpload(true); setError(""); }}>
-            <Upload size={16} />
-            <span>上传</span>
-          </button>
+          <div className="button-row">
+            <button onClick={() => setShowRules(true)}>
+              <Settings2 size={16} />
+              <span>正则库</span>
+            </button>
+            <button className="primary" onClick={() => { setShowUpload(true); setError(""); }}>
+              <Upload size={16} />
+              <span>上传</span>
+            </button>
+          </div>
         </div>
         <div className="table-wrap">
           <table>
@@ -492,8 +625,8 @@ function TextsView({ texts, onUploaded }: { texts: TextItem[]; onUploaded: () =>
       </div>
 
 {showChunks && (
-        <div className="modal-backdrop" role="presentation" onClick={() => setShowChunks(false)}>
-          <div className="modal-panel" style={{ maxWidth: "800px", maxHeight: "80vh" }} onClick={(e) => e.stopPropagation()}>
+        <Overlay onClose={() => setShowChunks(false)}>
+          <div className="modal-panel" style={{ maxWidth: "800px", maxHeight: "80vh" }}>
             <div className="panel-heading">
               <h2>文本分块 - {selectedTextTitle}</h2>
               <button className="icon-button" onClick={() => setShowChunks(false)} title="关闭">
@@ -501,6 +634,64 @@ function TextsView({ texts, onUploaded }: { texts: TextItem[]; onUploaded: () =>
               </button>
             </div>
             <div style={{ padding: "16px", overflowY: "auto", maxHeight: "calc(80vh - 120px)" }}>
+              <div className="config-section">
+                <div className="form-grid">
+                  <NumberField
+                    label="Chunk 字符数"
+                    value={splitConfig.chunk_size_chars}
+                    onChange={(value) => patchSplitConfig({ chunk_size_chars: value })}
+                  />
+                  <NumberField
+                    label="Overlap 字符数"
+                    value={splitConfig.chunk_overlap_chars}
+                    onChange={(value) => patchSplitConfig({ chunk_overlap_chars: value })}
+                  />
+                </div>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={splitConfig.chapter_rules.enabled}
+                    onChange={(event) =>
+                      patchSplitConfig({
+                        chapter_rules: { ...splitConfig.chapter_rules, enabled: event.target.checked },
+                      })
+                    }
+                  />
+                  启用章节正则
+                </label>
+                <div className="pattern-list">
+                  {splitConfig.chapter_rules.patterns.map((pattern, index) => (
+                    <div className="pattern-row" key={`${pattern}-${index}`}>
+                      <input value={pattern} onChange={(event) => updatePattern(index, event.target.value)} />
+                      <button className="danger compact" onClick={() => removePattern(index)}>
+                        <Trash2 size={14} />
+                        <span>删除</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <div className="pattern-row">
+                  <input value={newPattern} placeholder="新增章节正则" onChange={(event) => setNewPattern(event.target.value)} />
+                  <label className="checkbox-row">
+                    <input type="checkbox" checked={addToGlobal} onChange={(event) => setAddToGlobal(event.target.checked)} />
+                    加入全局
+                  </label>
+                  <button className="compact" onClick={addTextPattern}>
+                    <Plus size={14} />
+                    <span>添加</span>
+                  </button>
+                </div>
+                <div className="button-row">
+                  <button onClick={() => selectedTextId && loadChunks(selectedTextId, 1)}>
+                    <Search size={16} />
+                    <span>预览</span>
+                  </button>
+                  <button className="primary" onClick={() => saveSplitConfig()}>
+                    <Save size={16} />
+                    <span>保存到文本</span>
+                  </button>
+                </div>
+              </div>
               {chunksLoading ? (
                 <div style={{ textAlign: "center", padding: "24px", color: "#999" }}>加载中...</div>
               ) : chunks.length === 0 ? (
@@ -531,7 +722,7 @@ function TextsView({ texts, onUploaded }: { texts: TextItem[]; onUploaded: () =>
                             </span>
                           </div>
                           <div style={{ color: "#999", fontSize: "13px" }}>
-                            字符 {chunk.start_char}-{chunk.end_char} | ~{chunk.estimated_tokens} tokens
+                            字符 {chunk.start_char}-{chunk.end_char} | {chunk.char_count} chars | {chunk.token_count} tokens
                           </div>
                         </div>
                         {expandedChunkId === chunk.id && (
@@ -563,11 +754,19 @@ function TextsView({ texts, onUploaded }: { texts: TextItem[]; onUploaded: () =>
               )}
             </div>
           </div>
-        </div>
+        </Overlay>
+      )}
+
+      {showRules && (
+        <ChapterRulesModal
+          rules={chapterRules}
+          onClose={() => setShowRules(false)}
+          onChanged={onChanged}
+        />
       )}
 
       {showUpload && (
-        <div className="modal-backdrop" role="presentation">
+        <Overlay onClose={() => setShowUpload(false)}>
           <div className="modal-panel">
             <div className="panel-heading">
               <h2>上传 TXT</h2>
@@ -592,9 +791,141 @@ function TextsView({ texts, onUploaded }: { texts: TextItem[]; onUploaded: () =>
               </button>
             </div>
           </div>
-        </div>
+        </Overlay>
       )}
     </section>
+  );
+}
+
+function ChapterRulesModal({
+  rules,
+  onClose,
+  onChanged,
+}: {
+  rules: ChapterRule[];
+  onClose: () => void;
+  onChanged: () => Promise<void>;
+}) {
+  const [name, setName] = React.useState("");
+  const [pattern, setPattern] = React.useState("");
+  const [editing, setEditing] = React.useState<Record<number, ChapterRule>>({});
+
+  const addRule = async () => {
+    if (!name.trim() || !pattern.trim()) return;
+    await api("/api/chapter-rules", {
+      method: "POST",
+      body: JSON.stringify({ name, pattern, enabled: true }),
+    });
+    setName("");
+    setPattern("");
+    await onChanged();
+  };
+
+  const saveRule = async (rule: ChapterRule) => {
+    await api(`/api/chapter-rules/${rule.id}`, {
+      method: "PUT",
+      body: JSON.stringify(rule),
+    });
+    setEditing((current) => {
+      const next = { ...current };
+      delete next[rule.id];
+      return next;
+    });
+    await onChanged();
+  };
+
+  const deleteRule = async (rule: ChapterRule) => {
+    await api(`/api/chapter-rules/${rule.id}`, { method: "DELETE" });
+    await onChanged();
+  };
+
+  return (
+    <Overlay onClose={onClose}>
+      <div className="modal-panel task-detail-modal">
+        <div className="panel-heading">
+          <h2>全局章节正则</h2>
+          <button className="icon-button" onClick={onClose} title="关闭">
+            <X size={18} />
+          </button>
+        </div>
+        <div className="pattern-row">
+          <input value={name} placeholder="名称" onChange={(event) => setName(event.target.value)} />
+          <input value={pattern} placeholder="正则表达式" onChange={(event) => setPattern(event.target.value)} />
+          <button className="primary compact" disabled={!name.trim() || !pattern.trim()} onClick={addRule}>
+            <Plus size={14} />
+            <span>新增</span>
+          </button>
+        </div>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>启用</th>
+                <th>名称</th>
+                <th>正则</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rules.map((rule) => {
+                const draft = editing[rule.id] ?? rule;
+                const isEditing = Boolean(editing[rule.id]);
+                return (
+                  <tr key={rule.id}>
+                    <td>
+                      <input
+                        type="checkbox"
+                        checked={draft.enabled}
+                        onChange={(event) =>
+                          setEditing((current) => ({
+                            ...current,
+                            [rule.id]: { ...draft, enabled: event.target.checked },
+                          }))
+                        }
+                      />
+                    </td>
+                    <td>
+                      <input
+                        value={draft.name}
+                        onChange={(event) =>
+                          setEditing((current) => ({
+                            ...current,
+                            [rule.id]: { ...draft, name: event.target.value },
+                          }))
+                        }
+                      />
+                    </td>
+                    <td>
+                      <input
+                        value={draft.pattern}
+                        onChange={(event) =>
+                          setEditing((current) => ({
+                            ...current,
+                            [rule.id]: { ...draft, pattern: event.target.value },
+                          }))
+                        }
+                      />
+                    </td>
+                    <td>
+                      <div className="button-row">
+                        <button className="compact" disabled={!isEditing} onClick={() => saveRule(draft)}>
+                          <Save size={14} />
+                          <span>保存</span>
+                        </button>
+                        <button className="danger compact" onClick={() => deleteRule(rule)}>
+                          <Trash2 size={14} />
+                          <span>删除</span>
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </Overlay>
   );
 }
 
@@ -603,6 +934,7 @@ function JobsView(props: {
   prompts: PromptVersion[];
   parameters: ParameterVersion[];
   providers: LlmProviderConfig[];
+  chapterRules: ChapterRule[];
   jobs: Job[];
   selectedJob: Job | null;
   progress: JobProgress | null;
@@ -616,7 +948,13 @@ function JobsView(props: {
   const [promptId, setPromptId] = React.useState("");
   const [parameterId, setParameterId] = React.useState("");
   const [modelRouteId, setModelRouteId] = React.useState("");
+  const [inputTokenLimit, setInputTokenLimit] = React.useState(8192);
+  const [splitConfig, setSplitConfig] = React.useState<SplitConfig>(defaultSplitConfig);
+  const [previewChunks, setPreviewChunks] = React.useState<TextChunk[]>([]);
+  const [previewTotal, setPreviewTotal] = React.useState(0);
+  const [previewLoading, setPreviewLoading] = React.useState(false);
   const batchPrompts = props.prompts.filter((prompt) => prompt.task_kind === "batch_summary");
+  const [expandedPreviewChunkId, setExpandedPreviewChunkId] = React.useState<number | null>(null);
   const enabledModels = props.providers.flatMap((provider) =>
     provider.models
       .filter((model) => provider.enabled && model.enabled && model.model_route_id)
@@ -624,12 +962,15 @@ function JobsView(props: {
         routeId: String(model.model_route_id),
         label: model.route_label ?? `${provider.name}:${model.model_id}`,
         defaultBatchSummary: model.default_batch_summary,
+        maxContextSize: model.max_context_size,
       })),
   );
   const defaultBatchModel = enabledModels.find((model) => model.defaultBatchSummary);
   const preferredModelRouteId = defaultBatchModel?.routeId || enabledModels[0]?.routeId || "1";
   const defaultParameter = props.parameters.find((parameter) => parameter.is_default);
   const preferredParameterId = String(defaultParameter?.id ?? props.parameters[0]?.id ?? "");
+  const selectedModel = enabledModels.find((model) => model.routeId === modelRouteId);
+  const maxContextSize = selectedModel?.maxContextSize ?? 8192;
 
   React.useEffect(() => {
     setTextId((current) => current || String(props.texts[0]?.id ?? ""));
@@ -644,6 +985,40 @@ function JobsView(props: {
     );
   }, [props.texts, batchPrompts, props.parameters, enabledModels, preferredModelRouteId, preferredParameterId]);
 
+  React.useEffect(() => {
+    setInputTokenLimit((current) => Math.min(current || maxContextSize, maxContextSize));
+  }, [maxContextSize]);
+
+  React.useEffect(() => {
+    if (!showCreate || !textId) return;
+    api<SplitConfig>(`/api/texts/${textId}/split-config`)
+      .then((config) => {
+        setSplitConfig(config);
+        setPreviewChunks([]);
+        setPreviewTotal(0);
+      })
+      .catch(() => setSplitConfig(defaultSplitConfig));
+  }, [showCreate, textId]);
+
+  const patchSplitConfig = (patch: Partial<SplitConfig>) => {
+    setSplitConfig((current) => ({ ...current, ...patch }));
+  };
+
+  const previewTaskChunks = async () => {
+    if (!textId) return;
+    setPreviewLoading(true);
+    try {
+      const data = await api<TextChunksResponse>(`/api/texts/${textId}/chunks/preview?page=1&page_size=20`, {
+        method: "POST",
+        body: JSON.stringify({ config: splitConfig }),
+      });
+      setPreviewChunks(data.chunks);
+      setPreviewTotal(data.total);
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
   const createJob = async () => {
     const result = await api<{ id: number }>("/api/jobs", {
       method: "POST",
@@ -652,6 +1027,8 @@ function JobsView(props: {
         prompt_version_id: promptId ? Number(promptId) : undefined,
         parameter_version_id: Number(parameterId),
         model_route_id: Number(modelRouteId),
+        input_token_limit: inputTokenLimit,
+        split_config: splitConfig,
       }),
     });
     props.onSelectedJob(result.id);
@@ -708,6 +1085,8 @@ function JobsView(props: {
             onClick={() => {
               setModelRouteId(preferredModelRouteId);
               setParameterId(preferredParameterId);
+              const preferredModel = enabledModels.find((model) => model.routeId === preferredModelRouteId);
+              setInputTokenLimit(preferredModel?.maxContextSize ?? 8192);
               setShowCreate(true);
             }}
           >
@@ -779,55 +1158,179 @@ function JobsView(props: {
       </div>
 
       {showCreate && (
-        <div className="modal-backdrop" role="presentation">
-          <div className="modal-panel">
+        <Overlay onClose={() => setShowCreate(false)}>
+          <div className="create-job-modal">
             <div className="panel-heading">
               <h2>新建任务</h2>
               <button className="icon-button" onClick={() => setShowCreate(false)} title="关闭">
                 <X size={18} />
               </button>
             </div>
-            <label>
-              文本
-              <select value={textId} onChange={(event) => setTextId(event.target.value)}>
-                {props.texts.map((text) => (
-                  <option key={text.id} value={text.id}>
-                    #{text.id} {text.title}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              Batch Prompt
-              <select value={promptId} onChange={(event) => setPromptId(event.target.value)}>
-                {batchPrompts.map((prompt) => (
-                  <option key={prompt.id} value={prompt.id}>
-                    #{prompt.id} {prompt.name} v{prompt.version} [{prompt.source}]
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              模型
-              <select value={modelRouteId} onChange={(event) => setModelRouteId(event.target.value)}>
-                <option value="1">mock-local</option>
-                {enabledModels.map((model) => (
-                  <option key={model.routeId} value={model.routeId}>
-                    {model.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              参数版本
-              <select value={parameterId} onChange={(event) => setParameterId(event.target.value)}>
-                {props.parameters.map((parameter) => (
-                  <option key={parameter.id} value={parameter.id}>
-                    #{parameter.id} {parameter.name} v{parameter.version}{parameter.is_default ? " [默认]" : ""}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="create-job-top-row">
+              <label>
+                文本
+                <select value={textId} onChange={(event) => setTextId(event.target.value)}>
+                  {props.texts.map((text) => (
+                    <option key={text.id} value={text.id}>
+                      #{text.id} {text.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Batch Prompt
+                <select value={promptId} onChange={(event) => setPromptId(event.target.value)}>
+                  {batchPrompts.map((prompt) => (
+                    <option key={prompt.id} value={prompt.id}>
+                      #{prompt.id} {prompt.name} v{prompt.version} [{prompt.source}]
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                模型
+                <select value={modelRouteId} onChange={(event) => setModelRouteId(event.target.value)}>
+                  <option value="1">mock-local</option>
+                  {enabledModels.map((model) => (
+                    <option key={model.routeId} value={model.routeId}>
+                      {model.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                参数版本
+                <select value={parameterId} onChange={(event) => setParameterId(event.target.value)}>
+                  {props.parameters.map((parameter) => (
+                    <option key={parameter.id} value={parameter.id}>
+                      #{parameter.id} {parameter.name} v{parameter.version}{parameter.is_default ? " [默认]" : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="create-job-columns">
+              <div className="create-job-col">
+                <h3>LLM 参数</h3>
+                <NumberField
+                  label={`输入 token 上限，最大 ${maxContextSize}`}
+                  value={inputTokenLimit}
+                  onChange={(value) => setInputTokenLimit(Math.max(1, Math.min(value, maxContextSize)))}
+                />
+                <h3 style={{ marginTop: "16px" }}>任务分割</h3>
+                <NumberField
+                  label="Chunk 字符数"
+                  value={splitConfig.chunk_size_chars}
+                  onChange={(value) => patchSplitConfig({ chunk_size_chars: value })}
+                />
+                <NumberField
+                  label="Overlap 字符数"
+                  value={splitConfig.chunk_overlap_chars}
+                  onChange={(value) => patchSplitConfig({ chunk_overlap_chars: value })}
+                />
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={splitConfig.chapter_rules.enabled}
+                    onChange={(event) =>
+                      patchSplitConfig({
+                        chapter_rules: { ...splitConfig.chapter_rules, enabled: event.target.checked },
+                      })
+                    }
+                  />
+                  启用章节正则
+                </label>
+                <div className="pattern-list">
+                  {splitConfig.chapter_rules.patterns.map((pattern, index) => (
+                    <div className="pattern-row" key={`${pattern}-${index}`}>
+                      <input
+                        value={pattern}
+                        onChange={(event) =>
+                          patchSplitConfig({
+                            chapter_rules: {
+                              ...splitConfig.chapter_rules,
+                              patterns: splitConfig.chapter_rules.patterns.map((item, currentIndex) =>
+                                currentIndex === index ? event.target.value : item,
+                              ),
+                            },
+                          })
+                        }
+                      />
+                      <button
+                        className="danger compact"
+                        onClick={() =>
+                          patchSplitConfig({
+                            chapter_rules: {
+                              ...splitConfig.chapter_rules,
+                              patterns: splitConfig.chapter_rules.patterns.filter((_, currentIndex) => currentIndex !== index),
+                            },
+                          })
+                        }
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <div className="button-row">
+                  <button
+                    className="compact"
+                    onClick={() =>
+                      patchSplitConfig({
+                        chapter_rules: {
+                          ...splitConfig.chapter_rules,
+                          patterns: [...splitConfig.chapter_rules.patterns, ""],
+                        },
+                      })
+                    }
+                  >
+                    <Plus size={14} />
+                    <span>新增正则</span>
+                  </button>
+                  <button className="compact" onClick={previewTaskChunks}>
+                    <Search size={14} />
+                    <span>{previewLoading ? "预览中" : "预览分割"}</span>
+                  </button>
+                </div>
+              </div>
+              <div className="create-job-col create-job-preview">
+                <h3>分割结果</h3>
+                {previewLoading ? (
+                  <div className="empty-hint">加载中...</div>
+                ) : previewChunks.length === 0 ? (
+                  <div className="empty-hint">点击左侧"预览分割"查看结果</div>
+                ) : (
+                  <>
+                    <div className="preview-summary">共 {previewTotal} 个 chunks，显示前 {previewChunks.length} 个</div>
+                    <div className="preview-chunk-list">
+                      {previewChunks.map((chunk) => (
+                        <div key={chunk.id} className="preview-chunk-item">
+                          <div
+                            className="preview-chunk-header"
+                            onClick={() => setExpandedPreviewChunkId(expandedPreviewChunkId === chunk.id ? null : chunk.id)}
+                          >
+                            <div>
+                              <strong>Chunk #{chunk.chunk_index}</strong>
+                              {chunk.chapter_hint && (
+                                <span className="preview-chapter-hint">{chunk.chapter_hint}</span>
+                              )}
+                            </div>
+                            <span className="preview-chunk-meta">
+                              {chunk.start_char}-{chunk.end_char} | {chunk.char_count}c | {chunk.token_count}t
+                            </span>
+                          </div>
+                          {expandedPreviewChunkId === chunk.id && (
+                            <div className="preview-chunk-content">
+                              {chunk.content}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
             <div className="button-row">
               <button onClick={() => setShowCreate(false)}>取消</button>
               <button className="primary" disabled={!textId || !parameterId} onClick={createJob}>
@@ -836,11 +1339,11 @@ function JobsView(props: {
               </button>
             </div>
           </div>
-        </div>
+        </Overlay>
       )}
 
       {detailJob && (
-        <div className="modal-backdrop" role="presentation">
+        <Overlay onClose={() => setDetailJobId(null)}>
           <div className="modal-panel task-detail-modal">
             <div className="panel-heading">
               <h2>任务详情 #{detailJob.id}</h2>
@@ -863,6 +1366,8 @@ function JobsView(props: {
               <Metric label="已完成 chunks" value={detailJob.processed_chunks} />
               <Metric label="已完成 batches" value={`${detailJob.completed_batches}/${detailJob.total_batches}`} />
               <Metric label="Prompt" value={detailJob.prompt_version_id} />
+              <Metric label="输入 token 上限" value={detailJob.input_token_limit} />
+              <Metric label="Chunk 字符数" value={detailJob.split_config.chunk_size_chars} />
             </div>
             {detailJob.current_error && <p className="error-text">{detailJob.current_error}</p>}
             <div className="button-row">
@@ -886,7 +1391,7 @@ function JobsView(props: {
               ))}
             </ul>
           </div>
-        </div>
+        </Overlay>
       )}
     </section>
   );
@@ -962,8 +1467,8 @@ function BatchSummaryView(props: {
       </div>
 
       {props.selectedSummary && (
-        <div className="modal-backdrop" role="presentation" onDoubleClick={() => props.onSelect(null)}>
-          <div className="modal-panel batch-detail-modal" onDoubleClick={(event) => event.stopPropagation()}>
+        <Overlay onClose={() => props.onSelect(null)}>
+          <div className="modal-panel batch-detail-modal">
             <div className="panel-heading">
               <h2>Batch Summary 详情</h2>
               <button className="icon-button" onClick={() => props.onSelect(null)} title="关闭">
@@ -992,7 +1497,7 @@ function BatchSummaryView(props: {
           <DetailBlock title="_llm" value={formatJsonField(props.selectedSummary.content._llm)} />
           <pre>{JSON.stringify(props.selectedSummary.content, null, 2)}</pre>
           </div>
-        </div>
+        </Overlay>
       )}
     </section>
   );
@@ -1124,7 +1629,7 @@ function PromptsView({
       </div>
 
       {showCreate && (
-        <div className="modal-backdrop" role="presentation">
+        <Overlay onClose={() => setShowCreate(false)}>
           <div className="modal-panel">
             <div className="panel-heading">
               <h2>新建 Prompt</h2>
@@ -1170,7 +1675,7 @@ function PromptsView({
               </button>
             </div>
           </div>
-        </div>
+        </Overlay>
       )}
     </section>
   );
@@ -1184,6 +1689,7 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
   const [apiKey, setApiKey] = React.useState("");
   const [modelId, setModelId] = React.useState("gpt-4.1-mini");
   const [maxTokens, setMaxTokens] = React.useState(4096);
+  const [maxContextSize, setMaxContextSize] = React.useState(128000);
   const [providerChoice, setProviderChoice] = React.useState(NEW_PROVIDER_VALUE);
   const isCreatingProvider = providerChoice === NEW_PROVIDER_VALUE;
 
@@ -1241,7 +1747,7 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
         base_url: baseUrl,
         api_key: apiKey,
         enabled: true,
-        models: [{ model_id: modelId, max_tokens: maxTokens, enabled: true }],
+        models: [{ model_id: modelId, max_tokens: maxTokens, max_context_size: maxContextSize, enabled: true }],
       }),
     });
     setName("");
@@ -1269,7 +1775,7 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
     }
     await api(`/api/llm-providers/${providerChoice}/models`, {
       method: "POST",
-      body: JSON.stringify({ model_id: modelId, max_tokens: maxTokens, enabled: true }),
+      body: JSON.stringify({ model_id: modelId, max_tokens: maxTokens, max_context_size: maxContextSize, enabled: true }),
     });
     setShowCreate(false);
     await onChanged();
@@ -1281,12 +1787,27 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
       body: JSON.stringify({
         model_id: model.model_id,
         max_tokens: model.max_tokens,
+        max_context_size: model.max_context_size,
         enabled: !model.enabled,
       }),
     });
     await onChanged();
   };
 
+
+  const updateModel = async (model: LlmModelConfig, patch: Partial<Pick<LlmModelConfig, "max_tokens" | "max_context_size">>) => {
+    await api(`/api/llm-models/${model.id}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        model_id: model.model_id,
+        max_tokens: model.max_tokens,
+        max_context_size: model.max_context_size,
+        enabled: model.enabled,
+        ...patch,
+      }),
+    });
+    await onChanged();
+  };
   const setDefaultModel = async (model: LlmModelConfig, taskKind: "batch_summary" | "state_delta") => {
     await api(`/api/llm-models/${model.id}/default`, {
       method: "POST",
@@ -1377,6 +1898,8 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
                 <tr>
                   <th>厂商</th>
                   <th>模型</th>
+                  <th>输出上限</th>
+                  <th>输入上下文</th>
                   <th>摘要默认</th>
                   <th>状态默认</th>
                   <th>操作</th>
@@ -1387,7 +1910,9 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
                   provider.models.map((model) => (
                     <tr key={model.id}>
                       <td>{provider.name}</td>
-                      <td>{model.model_id} / {model.max_tokens}</td>
+                      <td>{model.model_id}</td>
+                      <td><input type="number" min={1} className="inline-edit" defaultValue={model.max_tokens} onBlur={(e) => { const v = Number(e.target.value); if (v > 0 && v !== model.max_tokens) updateModel(model, { max_tokens: v }); }} /></td>
+                      <td><input type="number" min={1} className="inline-edit" defaultValue={model.max_context_size} onBlur={(e) => { const v = Number(e.target.value); if (v > 0 && v !== model.max_context_size) updateModel(model, { max_context_size: v }); }} /></td>
                       <td>
                         <button
                           className={`compact ${model.default_batch_summary ? "btn-default-active" : ""}`}
@@ -1416,14 +1941,14 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
                 )}
                 {visibleProviders.length === 0 && (
                   <tr>
-                    <td colSpan={5} style={{ textAlign: "center", color: "#999", padding: "24px" }}>
+                    <td colSpan={7} style={{ textAlign: "center", color: "#999", padding: "24px" }}>
                       请在左侧选择要查看的厂商
                     </td>
                   </tr>
                 )}
                 {visibleProviders.length > 0 && visibleProviders.every((p) => p.models.length === 0) && (
                   <tr>
-                    <td colSpan={5} style={{ textAlign: "center", color: "#999", padding: "24px" }}>
+                    <td colSpan={7} style={{ textAlign: "center", color: "#999", padding: "24px" }}>
                       选中的厂商暂无模型，请点击上方"新建"添加
                     </td>
                   </tr>
@@ -1435,7 +1960,7 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
       </div>
 
       {showCreate && (
-        <div className="modal-backdrop" role="presentation">
+        <Overlay onClose={() => setShowCreate(false)}>
           <div className="modal-panel">
             <div className="panel-heading">
               <h2>新增模型</h2>
@@ -1475,8 +2000,12 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
               <input value={modelId} onChange={(event) => setModelId(event.target.value)} />
             </label>
             <label>
-              Max Tokens
+              输出 Max Tokens
               <input type="number" min={1} value={maxTokens} onChange={(event) => setMaxTokens(Number(event.target.value))} />
+            </label>
+            <label>
+              输入 Max Context Size
+              <input type="number" min={1} value={maxContextSize} onChange={(event) => setMaxContextSize(Number(event.target.value))} />
             </label>
             <div className="button-row">
               <button onClick={() => setShowCreate(false)}>取消</button>
@@ -1490,7 +2019,7 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
               </button>
             </div>
           </div>
-        </div>
+        </Overlay>
       )}
     </section>
   );
@@ -1633,7 +2162,7 @@ function ParametersView({ parameters, onChanged }: { parameters: ParameterVersio
       </div>
 
       {showCreate && (
-        <div className="modal-backdrop" role="presentation">
+        <Overlay onClose={() => setShowCreate(false)}>
           <div className="modal-panel task-detail-modal">
             <div className="panel-heading">
               <h2>新建参数版本</h2>
@@ -1746,7 +2275,7 @@ function ParametersView({ parameters, onChanged }: { parameters: ParameterVersio
               </button>
             </div>
           </div>
-        </div>
+        </Overlay>
       )}
     </section>
   );

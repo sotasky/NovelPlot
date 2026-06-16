@@ -9,7 +9,7 @@ use sqlx::{Row, SqlitePool};
 use crate::{
     chunking::{split_text, NewChunk},
     llm::{validate_batch_summary, LlmBatchRequest},
-    models::ParameterConfig,
+    models::{ParameterConfig, SplitConfig},
     routes::AppState,
 };
 
@@ -40,6 +40,7 @@ async fn run_job_inner(state: AppState, job_id: i64) -> anyhow::Result<()> {
     let job = sqlx::query(
         r#"
         SELECT j.text_id, j.prompt_version_id, j.parameter_version_id, j.model_route_id,
+               j.input_token_limit, j.split_config_json,
                t.content, p.content AS prompt_content, p.system_prompt, p.user_prompt, pv.config_json
         FROM jobs j
         JOIN texts t ON t.id = j.text_id
@@ -57,6 +58,7 @@ async fn run_job_inner(state: AppState, job_id: i64) -> anyhow::Result<()> {
     let prompt_version_id: i64 = job.get("prompt_version_id");
     let parameter_version_id: i64 = job.get("parameter_version_id");
     let model_route_id: i64 = job.get("model_route_id");
+    let input_token_limit: i64 = job.get("input_token_limit");
     let content: String = job.get("content");
     let prompt_content: String = job.get("prompt_content");
     let system_prompt: String = non_empty_or_default(
@@ -67,10 +69,16 @@ async fn run_job_inner(state: AppState, job_id: i64) -> anyhow::Result<()> {
         non_empty_or_default(job.get("user_prompt"), default_batch_summary_user_prompt());
     let config: ParameterConfig = serde_json::from_str(&job.get::<String, _>("config_json"))
         .context("parameter config is invalid JSON")?;
+    let split_config: SplitConfig = serde_json::from_str(&job.get::<String, _>("split_config_json"))
+        .unwrap_or_else(|_| SplitConfig::from(&config));
 
-    ensure_chunks(&state.pool, text_id, &content, &config).await?;
-    let chunks = load_chunks(&state.pool, text_id).await?;
-    let batches = make_batches(&chunks, config.batch_size.max(1));
+    let chunks = split_text(
+        &content,
+        split_config.chunk_size_chars,
+        split_config.chunk_overlap_chars,
+        Some(&split_config.chapter_rules),
+    );
+    let batches = make_batches_by_token_limit(&chunks, input_token_limit.max(1));
     let total_batches = batches.len() as i64;
     let total_chunks = chunks.len() as i64;
     let completed_batches = count_completed_batches(&state.pool, job_id).await?;
@@ -129,6 +137,7 @@ async fn run_job_inner(state: AppState, job_id: i64) -> anyhow::Result<()> {
             let prompt_clone = prompt_content.clone();
             let sys_clone = system_prompt.clone();
             let usr_clone = user_prompt.clone();
+            let schema_version = config.schema_version;
 
             let handle = tokio::spawn(async move {
                 let _permit = permit; // held until task completes
@@ -140,7 +149,7 @@ async fn run_job_inner(state: AppState, job_id: i64) -> anyhow::Result<()> {
                     parameter_version_id,
                     model_route_id,
                     batch_index,
-                    config.schema_version,
+                    schema_version,
                     prompt_clone,
                     sys_clone,
                     usr_clone,
@@ -188,80 +197,25 @@ async fn run_job_inner(state: AppState, job_id: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn ensure_chunks(
-    pool: &SqlitePool,
-    text_id: i64,
-    content: &str,
-    config: &ParameterConfig,
-) -> anyhow::Result<()> {
-    let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM text_chunks WHERE text_id = ?")
-        .bind(text_id)
-        .fetch_one(pool)
-        .await?;
-    if existing > 0 {
-        return Ok(());
-    }
+fn make_batches_by_token_limit(chunks: &[NewChunk], input_token_limit: i64) -> Vec<Vec<NewChunk>> {
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut current_tokens = 0i64;
 
-    let chunks = split_text(
-        content,
-        config.chunk_target_chars,
-        config.chunk_overlap_chars,
-        Some(&config.chapter_rules),
-    );
-    let mut tx = pool.begin().await?;
     for chunk in chunks {
-        sqlx::query(
-            r#"
-            INSERT INTO text_chunks
-                (text_id, chunk_index, start_char, end_char, chapter_hint, estimated_tokens, content)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(text_id)
-        .bind(chunk.chunk_index)
-        .bind(chunk.start_char)
-        .bind(chunk.end_char)
-        .bind(chunk.chapter_hint)
-        .bind(chunk.estimated_tokens)
-        .bind(chunk.content)
-        .execute(&mut *tx)
-        .await?;
+        let chunk_tokens = chunk.token_count.max(1);
+        if !current.is_empty() && current_tokens + chunk_tokens > input_token_limit {
+            batches.push(std::mem::take(&mut current));
+            current_tokens = 0;
+        }
+        current.push(chunk.clone());
+        current_tokens += chunk_tokens;
     }
-    tx.commit().await?;
-    Ok(())
-}
 
-async fn load_chunks(pool: &SqlitePool, text_id: i64) -> anyhow::Result<Vec<NewChunk>> {
-    let rows = sqlx::query(
-        r#"
-        SELECT chunk_index, start_char, end_char, chapter_hint, estimated_tokens, content
-        FROM text_chunks
-        WHERE text_id = ?
-        ORDER BY chunk_index
-        "#,
-    )
-    .bind(text_id)
-    .fetch_all(pool)
-    .await?;
-
-    Ok(rows
-        .into_iter()
-        .map(|row| NewChunk {
-            chunk_index: row.get("chunk_index"),
-            start_char: row.get("start_char"),
-            end_char: row.get("end_char"),
-            chapter_hint: row.get("chapter_hint"),
-            estimated_tokens: row.get("estimated_tokens"),
-            content: row.get("content"),
-        })
-        .collect())
-}
-
-fn make_batches(chunks: &[NewChunk], batch_size: usize) -> Vec<Vec<NewChunk>> {
-    chunks
-        .chunks(batch_size)
-        .map(|chunk_group| chunk_group.to_vec())
-        .collect()
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -281,7 +235,14 @@ async fn process_batch(
 ) -> anyhow::Result<()> {
     let first_chunk = chunks.first().context("empty batch")?.chunk_index;
     let last_chunk = chunks.last().context("empty batch")?.chunk_index;
-    let input_range = json!({ "chunk_start": first_chunk, "chunk_end": last_chunk });
+    let first_char = chunks.first().context("empty batch")?.start_char;
+    let last_char = chunks.last().context("empty batch")?.end_char;
+    let input_range = json!({
+        "chunk_start": first_chunk,
+        "chunk_end": last_chunk,
+        "char_start": first_char,
+        "char_end": last_char
+    });
     let started_at = Utc::now();
     let request_id = sqlx::query(
         r#"

@@ -1,4 +1,4 @@
-node_modules/
+﻿node_modules/
 dist/
 target/
 backend/target/
@@ -9,3 +9,4 @@ src-tauri/target/
 *.log
 .env
 .DS_Store
+novelplot.db

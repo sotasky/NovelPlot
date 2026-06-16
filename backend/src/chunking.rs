@@ -9,7 +9,7 @@ pub struct NewChunk {
     pub start_char: i64,
     pub end_char: i64,
     pub chapter_hint: String,
-    pub estimated_tokens: i64,
+    pub token_count: i64,
     pub content: String,
 }
 
@@ -49,12 +49,13 @@ pub fn split_text(
         }
 
         let text: String = chars[start..end].iter().collect();
+        let token_count = count_input_tokens(&text);
         chunks.push(NewChunk {
             chunk_index: index,
             start_char: start as i64,
             end_char: end as i64,
             chapter_hint: chapter_for(&chapters, start),
-            estimated_tokens: estimate_tokens(&text),
+            token_count,
             content: text,
         });
 
@@ -152,9 +153,24 @@ fn chapter_for(markers: &[ChapterMarker], start: usize) -> String {
         .unwrap_or_else(|| "未识别章节".to_string())
 }
 
-pub fn estimate_tokens(text: &str) -> i64 {
-    let chars = text.chars().count() as i64;
-    ((chars as f64) / 1.8).ceil() as i64
+pub fn count_input_tokens(text: &str) -> i64 {
+    let mut tokens = 0i64;
+    let mut in_ascii_word = false;
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if !in_ascii_word {
+                tokens += 1;
+                in_ascii_word = true;
+            }
+            continue;
+        }
+        in_ascii_word = false;
+        if ch.is_whitespace() {
+            continue;
+        }
+        tokens += 1;
+    }
+    tokens
 }
 
 #[cfg(test)]

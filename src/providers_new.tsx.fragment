@@ -1,4 +1,4 @@
-function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[]; onChanged: () => Promise<void> }) {
+﻿function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[]; onChanged: () => Promise<void> }) {
   const NEW_PROVIDER_VALUE = "__new_provider__";
   const [showCreate, setShowCreate] = React.useState(false);
   const [name, setName] = React.useState("");
@@ -118,14 +118,14 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
   };
 
   const removeModel = async (model: LlmModelConfig) => {
-    const ok = window.confirm(`删除模型 ${"${model.model_id}"}？历史任务记录会保留，但这个模型配置会从列表中移除。`);
+    const ok = window.confirm(`鍒犻櫎妯″瀷 ${"${model.model_id}"}锛熷巻鍙蹭换鍔¤褰曚細淇濈暀锛屼絾杩欎釜妯″瀷閰嶇疆浼氫粠鍒楄〃涓Щ闄ゃ€俙);
     if (!ok) return;
     await api(`/api/llm-models/${model.id}`, { method: "DELETE" });
     await onChanged();
   };
 
   const removeProvider = async (provider: LlmProviderConfig) => {
-    const ok = window.confirm(`删除厂商 ${"${provider.name}"}？该厂商下的模型配置会一起删除，历史任务和输入文件不会删除。`);
+    const ok = window.confirm(`鍒犻櫎鍘傚晢 ${"${provider.name}"}锛熻鍘傚晢涓嬬殑妯″瀷閰嶇疆浼氫竴璧峰垹闄わ紝鍘嗗彶浠诲姟鍜岃緭鍏ユ枃浠朵笉浼氬垹闄ゃ€俙);
     if (!ok) return;
     await api(`/api/llm-providers/${provider.id}`, { method: "DELETE" });
     if (providerChoice === String(provider.id)) {
@@ -139,11 +139,11 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
       <div className="providers-layout">
         {/* Left: provider list */}
         <div className="providers-left">
-          <h3>厂商</h3>
+          <h3>鍘傚晢</h3>
           <div className="providers-search">
             <Search size={14} />
             <input
-              placeholder="搜索厂商..."
+              placeholder="鎼滅储鍘傚晢..."
               value={providerSearch}
               onChange={(e) => setProviderSearch(e.target.value)}
             />
@@ -155,7 +155,7 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
               ref={(el) => { if (el) el.indeterminate = !allSelected && filteredProviders.some((p) => selectedProviderIds.has(p.id)); }}
               onChange={toggleAll}
             />
-            全选 / 全不选
+            鍏ㄩ€?/ 鍏ㄤ笉閫?
           </label>
           <div className="providers-list">
             {filteredProviders.map((provider) => (
@@ -169,7 +169,7 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
               </label>
             ))}
             {filteredProviders.length === 0 && (
-              <span style={{ fontSize: 13, color: "#999", padding: "4px 6px" }}>无匹配厂商</span>
+              <span style={{ fontSize: 13, color: "#999", padding: "4px 6px" }}>鏃犲尮閰嶅巶鍟?/span>
             )}
           </div>
         </div>
@@ -177,24 +177,24 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
         {/* Right: model table */}
         <div className="panel providers-right">
           <div className="panel-heading">
-            <h2>模型列表</h2>
+            <h2>妯″瀷鍒楄〃</h2>
             <button className="primary" onClick={() => setShowCreate(true)}>
               <Plus size={16} />
-              <span>新建</span>
+              <span>鏂板缓</span>
             </button>
           </div>
           <div className="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>厂商</th>
+                  <th>鍘傚晢</th>
                   <th>Base URL</th>
                   <th>Key</th>
-                  <th>模型</th>
+                  <th>妯″瀷</th>
                   <th>Route</th>
-                  <th>状态</th>
-                  <th>默认</th>
-                  <th>操作</th>
+                  <th>鐘舵€?/th>
+                  <th>榛樿</th>
+                  <th>鎿嶄綔</th>
                 </tr>
               </thead>
               <tbody>
@@ -204,19 +204,19 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
                         <tr key={`provider-${provider.id}`}>
                           <td>{provider.name}</td>
                           <td>{provider.base_url}</td>
-                          <td>{provider.api_key_set ? "已设置" : "未设置"}</td>
+                          <td>{provider.api_key_set ? "宸茶缃? : "鏈缃?}</td>
                           <td>-</td>
                           <td>-</td>
-                          <td><span className={`status ${provider.enabled ? "running" : "paused"}`}>厂商{provider.enabled ? "启用" : "禁用"}</span></td>
+                          <td><span className={`status ${provider.enabled ? "running" : "paused"}`}>鍘傚晢{provider.enabled ? "鍚敤" : "绂佺敤"}</span></td>
                           <td>-</td>
                           <td>
                             <div className="button-row">
                               <button className="compact" onClick={() => updateProvider(provider, !provider.enabled)}>
-                                {provider.enabled ? "禁用厂商" : "启用厂商"}
+                                {provider.enabled ? "绂佺敤鍘傚晢" : "鍚敤鍘傚晢"}
                               </button>
                               <button className="danger compact" onClick={() => removeProvider(provider)}>
                                 <Trash2 size={14} />
-                                <span>删除厂商</span>
+                                <span>鍒犻櫎鍘傚晢</span>
                               </button>
                             </div>
                           </td>
@@ -226,51 +226,51 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
                         <tr key={model.id}>
                           <td>{provider.name}</td>
                           <td>{provider.base_url}</td>
-                          <td>{provider.api_key_set ? "已设置" : "未设置"}</td>
+                          <td>{provider.api_key_set ? "宸茶缃? : "鏈缃?}</td>
                           <td>{model.model_id} / {model.max_tokens}</td>
                           <td>{model.route_label ?? "-"}</td>
                           <td>
                             <div className="status-stack">
-                              <span className={`status ${provider.enabled ? "running" : "paused"}`}>厂商{provider.enabled ? "启用" : "禁用"}</span>
-                              <span className={`status ${model.enabled ? "running" : "paused"}`}>模型{model.enabled ? "启用" : "禁用"}</span>
+                              <span className={`status ${provider.enabled ? "running" : "paused"}`}>鍘傚晢{provider.enabled ? "鍚敤" : "绂佺敤"}</span>
+                              <span className={`status ${model.enabled ? "running" : "paused"}`}>妯″瀷{model.enabled ? "鍚敤" : "绂佺敤"}</span>
                             </div>
                           </td>
                           <td>
                             <div className="status-stack">
-                              {model.default_batch_summary && <span className="status completed">摘要默认</span>}
-                              {model.default_state_delta && <span className="status completed">状态默认</span>}
+                              {model.default_batch_summary && <span className="status completed">鎽樿榛樿</span>}
+                              {model.default_state_delta && <span className="status completed">鐘舵€侀粯璁?/span>}
                               {!model.default_batch_summary && !model.default_state_delta && "-"}
                             </div>
                           </td>
                           <td>
                             <div className="button-row">
                               <button className="compact" onClick={() => updateProvider(provider, !provider.enabled)}>
-                                {provider.enabled ? "禁用厂商" : "启用厂商"}
+                                {provider.enabled ? "绂佺敤鍘傚晢" : "鍚敤鍘傚晢"}
                               </button>
                               <button className="compact" onClick={() => toggleModel(model)}>
-                                {model.enabled ? "禁用模型" : "启用模型"}
+                                {model.enabled ? "绂佺敤妯″瀷" : "鍚敤妯″瀷"}
                               </button>
                               <button
                                 className="compact"
                                 disabled={!provider.enabled || !model.enabled || model.default_batch_summary}
                                 onClick={() => setDefaultModel(model, "batch_summary")}
                               >
-                                设为摘要默认
+                                璁句负鎽樿榛樿
                               </button>
                               <button
                                 className="compact"
                                 disabled={!provider.enabled || !model.enabled || model.default_state_delta}
                                 onClick={() => setDefaultModel(model, "state_delta")}
                               >
-                                设为状态默认
+                                璁句负鐘舵€侀粯璁?
                               </button>
                               <button className="danger compact" onClick={() => removeModel(model)}>
                                 <Trash2 size={14} />
-                                <span>删除模型</span>
+                                <span>鍒犻櫎妯″瀷</span>
                               </button>
                               <button className="danger compact" onClick={() => removeProvider(provider)}>
                                 <Trash2 size={14} />
-                                <span>删除厂商</span>
+                                <span>鍒犻櫎鍘傚晢</span>
                               </button>
                             </div>
                           </td>
@@ -280,7 +280,7 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
                 {visibleProviders.length === 0 && (
                   <tr>
                     <td colSpan={8} style={{ textAlign: "center", color: "#999", padding: "24px" }}>
-                      请在左侧选择要查看的厂商
+                      璇峰湪宸︿晶閫夋嫨瑕佹煡鐪嬬殑鍘傚晢
                     </td>
                   </tr>
                 )}
@@ -291,18 +291,18 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
       </div>
 
       {showCreate && (
-        <div className="modal-backdrop" role="presentation">
+        <Overlay onClose={() => setShowCreate(false)}>
           <div className="modal-panel">
             <div className="panel-heading">
-              <h2>新增模型</h2>
-              <button className="icon-button" onClick={() => setShowCreate(false)} title="关闭">
+              <h2>鏂板妯″瀷</h2>
+              <button className="icon-button" onClick={() => setShowCreate(false)} title="鍏抽棴">
                 <X size={18} />
               </button>
             </div>
             <label>
-              厂商
+              鍘傚晢
               <select value={providerChoice} onChange={(event) => setProviderChoice(event.target.value)}>
-                <option value={NEW_PROVIDER_VALUE}>新建厂商</option>
+                <option value={NEW_PROVIDER_VALUE}>鏂板缓鍘傚晢</option>
                 {providers.map((provider) => (
                   <option key={provider.id} value={provider.id}>
                     {provider.name}
@@ -313,7 +313,7 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
             {isCreatingProvider && (
               <>
                 <label>
-                  厂商名称
+                  鍘傚晢鍚嶇О
                   <input value={name} onChange={(event) => setName(event.target.value)} placeholder="OpenAI / OpenRouter / Local Proxy" />
                 </label>
                 <label>
@@ -327,7 +327,7 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
               </>
             )}
             <label>
-              模型 ID
+              妯″瀷 ID
               <input value={modelId} onChange={(event) => setModelId(event.target.value)} />
             </label>
             <label>
@@ -335,18 +335,18 @@ function ProvidersView({ providers, onChanged }: { providers: LlmProviderConfig[
               <input type="number" min={1} value={maxTokens} onChange={(event) => setMaxTokens(Number(event.target.value))} />
             </label>
             <div className="button-row">
-              <button onClick={() => setShowCreate(false)}>取消</button>
+              <button onClick={() => setShowCreate(false)}>鍙栨秷</button>
               <button
                 className="primary"
                 disabled={!modelId || (isCreatingProvider && (!name || !baseUrl || !apiKey))}
                 onClick={addModel}
               >
                 <Save size={16} />
-                <span>{isCreatingProvider ? "保存厂商和模型" : "添加模型"}</span>
+                <span>{isCreatingProvider ? "淇濆瓨鍘傚晢鍜屾ā鍨? : "娣诲姞妯″瀷"}</span>
               </button>
             </div>
           </div>
-        </div>
+        </Overlay>
       )}
     </section>
   );

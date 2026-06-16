@@ -21,19 +21,6 @@ const MIGRATIONS: &[&str] = &[
     )
     "#,
     r#"
-    CREATE TABLE IF NOT EXISTS text_chunks (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        text_id INTEGER NOT NULL REFERENCES texts(id) ON DELETE RESTRICT,
-        chunk_index INTEGER NOT NULL,
-        start_char INTEGER NOT NULL,
-        end_char INTEGER NOT NULL,
-        chapter_hint TEXT NOT NULL,
-        estimated_tokens INTEGER NOT NULL,
-        content TEXT NOT NULL,
-        UNIQUE(text_id, chunk_index)
-    )
-    "#,
-    r#"
     CREATE TABLE IF NOT EXISTS prompt_templates (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
@@ -97,6 +84,7 @@ const MIGRATIONS: &[&str] = &[
         provider_id INTEGER NOT NULL REFERENCES llm_providers(id) ON DELETE CASCADE,
         model_id TEXT NOT NULL,
         max_tokens INTEGER NOT NULL,
+        max_context_size INTEGER NOT NULL DEFAULT 8192,
         enabled INTEGER NOT NULL DEFAULT 1,
         model_route_id INTEGER REFERENCES model_routes(id) ON DELETE SET NULL,
         created_at TEXT NOT NULL,
@@ -115,6 +103,23 @@ const MIGRATIONS: &[&str] = &[
     )
     "#,
     r#"
+    CREATE TABLE IF NOT EXISTS chapter_rules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        pattern TEXT NOT NULL UNIQUE,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    "#,
+    r#"
+    CREATE TABLE IF NOT EXISTS text_split_settings (
+        text_id INTEGER PRIMARY KEY REFERENCES texts(id) ON DELETE CASCADE,
+        config_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    "#,
+    r#"
     CREATE TABLE IF NOT EXISTS jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         text_id INTEGER NOT NULL REFERENCES texts(id) ON DELETE RESTRICT,
@@ -128,6 +133,8 @@ const MIGRATIONS: &[&str] = &[
         completed_batches INTEGER NOT NULL DEFAULT 0,
         total_state_updates INTEGER NOT NULL DEFAULT 0,
         completed_state_updates INTEGER NOT NULL DEFAULT 0,
+        input_token_limit INTEGER NOT NULL DEFAULT 8192,
+        split_config_json TEXT NOT NULL DEFAULT '{}',
         current_error TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -211,6 +218,8 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         pool.execute(*migration).await?;
     }
 
+    pool.execute("DROP TABLE IF EXISTS text_chunks").await?;
+
     ensure_column(
         pool,
         "prompt_versions",
@@ -256,6 +265,27 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     ensure_column(
         pool,
         "llm_models",
+        "max_context_size",
+        "INTEGER NOT NULL DEFAULT 8192",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "jobs",
+        "input_token_limit",
+        "INTEGER NOT NULL DEFAULT 8192",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "jobs",
+        "split_config_json",
+        "TEXT NOT NULL DEFAULT '{}'",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "llm_models",
         "default_batch_summary",
         "INTEGER NOT NULL DEFAULT 0",
     )
@@ -293,6 +323,7 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         STATE_DELTA_USER_PROMPT,
     )
     .await?;
+    seed_default_chapter_rules(pool).await?;
 
     sqlx::query(
         r#"
@@ -329,6 +360,30 @@ async fn ensure_column(
     if !exists {
         pool.execute(format!("ALTER TABLE {table} ADD COLUMN {column} {definition}").as_str())
             .await?;
+    }
+    Ok(())
+}
+
+async fn seed_default_chapter_rules(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let defaults = [
+        ("中文章标题", r"第[零一二三四五六七八九十百千万\d]+章"),
+        ("中文节标题", r"第[零一二三四五六七八九十百千万\d]+节"),
+        ("英文 Chapter", r"Chapter\s+\d+"),
+        ("英文大写 CHAPTER", r"CHAPTER\s+\d+"),
+        ("开篇", "开篇"),
+        ("开头", "开头"),
+    ];
+    for (name, pattern) in defaults {
+        sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO chapter_rules (name, pattern, enabled, created_at, updated_at)
+            VALUES (?, ?, 1, datetime('now'), datetime('now'))
+            "#,
+        )
+        .bind(name)
+        .bind(pattern)
+        .execute(pool)
+        .await?;
     }
     Ok(())
 }

@@ -13,14 +13,17 @@ use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 
 use crate::{
+    chunking::{split_text, NewChunk},
     export,
     jobs::{insert_event, run_job},
     llm::LlmProvider,
     models::{
-        ArtifactView, BatchSummaryView, CopyDefaultPromptRequest, CreateJobRequest,
-        CreateModelRequest, CreateParameterRequest, CreatePromptRequest, CreateProviderRequest,
-        JobEventView, JobProgress, JobView, LlmModelView, LlmProviderView, PageQuery,
-        ParameterVersionView, PromptVersionView, SetDefaultModelRequest, TextDetail, TextListItem,
+        ArtifactView, BatchSummaryView, ChapterRuleConfig, ChapterRuleView, CopyDefaultPromptRequest,
+        CreateChapterRuleRequest, CreateJobRequest, CreateModelRequest, CreateParameterRequest,
+        CreatePromptRequest, CreateProviderRequest, JobEventView, JobProgress, JobView,
+        LlmModelView, LlmProviderView, PageQuery, ParameterVersionView, PreviewSplitRequest,
+        PromptVersionView, SaveTextSplitConfigRequest, SetDefaultModelRequest, SplitConfig,
+        SplitPreviewResponse, TextDetail, TextListItem, UpdateChapterRuleRequest,
         UpdateModelRequest, UpdateParameterRequest, UpdateProviderRequest,
     },
 };
@@ -61,6 +64,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/texts", get(list_texts).post(upload_text))
         .route("/api/texts/:id", get(get_text))
         .route("/api/texts/:id/chunks", get(get_text_chunks))
+        .route("/api/texts/:id/chunks/preview", post(preview_text_chunks))
+        .route(
+            "/api/texts/:id/split-config",
+            get(get_text_split_config).put(save_text_split_config),
+        )
+        .route("/api/chapter-rules", get(list_chapter_rules).post(create_chapter_rule))
+        .route(
+            "/api/chapter-rules/:id",
+            put(update_chapter_rule).delete(delete_chapter_rule),
+        )
         .route("/api/prompts", get(list_prompts).post(create_prompt))
         .route("/api/prompt-defaults", get(list_prompt_defaults))
         .route("/api/prompts/:id", get(get_prompt))
@@ -242,20 +255,12 @@ async fn get_text(
     .bind(id)
     .fetch_one(&state.pool)
     .await?;
-    let chunk_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM text_chunks WHERE text_id = ?")
-        .bind(id)
-        .fetch_one(&state.pool)
-        .await?;
     let item = text_from_row(row)?;
     let notes: String = sqlx::query_scalar("SELECT notes FROM texts WHERE id = ?")
         .bind(id)
         .fetch_one(&state.pool)
         .await?;
-    Ok(Json(TextDetail {
-        item,
-        notes,
-        chunk_count,
-    }))
+    Ok(Json(TextDetail { item, notes }))
 }
 
 #[derive(serde::Deserialize)]
@@ -264,74 +269,213 @@ struct ChunkQuery {
     page_size: Option<u32>,
 }
 
-#[derive(serde::Serialize)]
-struct TextChunkView {
-    id: i64,
-    chunk_index: i64,
-    start_char: i64,
-    end_char: i64,
-    chapter_hint: String,
-    estimated_tokens: i64,
-    content: String,
-}
-
-#[derive(serde::Serialize)]
-struct TextChunksResponse {
-    chunks: Vec<TextChunkView>,
-    total: i64,
-    page: u32,
-    page_size: u32,
-}
-
 async fn get_text_chunks(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Query(query): Query<ChunkQuery>,
-) -> Result<Json<TextChunksResponse>, ApiError> {
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(50).clamp(1, 100);
-    let offset = ((page - 1) * page_size) as i64;
-    let limit = page_size as i64;
+) -> Result<Json<SplitPreviewResponse>, ApiError> {
+    let config = load_text_split_config(&state.pool, id).await?;
+    preview_chunks_for_text(&state.pool, id, config, query).await.map(Json)
+}
 
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM text_chunks WHERE text_id = ?")
-        .bind(id)
-        .fetch_one(&state.pool)
-        .await?;
+async fn preview_text_chunks(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<ChunkQuery>,
+    Json(input): Json<PreviewSplitRequest>,
+) -> Result<Json<SplitPreviewResponse>, ApiError> {
+    let config = input
+        .config
+        .unwrap_or(load_text_split_config(&state.pool, id).await?);
+    preview_chunks_for_text(&state.pool, id, config, query).await.map(Json)
+}
 
-    let rows = sqlx::query(
+async fn get_text_split_config(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<SplitConfig>, ApiError> {
+    Ok(Json(load_text_split_config(&state.pool, id).await?))
+}
+
+async fn save_text_split_config(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<SaveTextSplitConfigRequest>,
+) -> Result<Json<SplitConfig>, ApiError> {
+    ensure_text_exists(&state.pool, id).await?;
+    let config_json = serde_json::to_string_pretty(&input.config)?;
+    sqlx::query(
         r#"
-        SELECT id, chunk_index, start_char, end_char, chapter_hint, estimated_tokens, content
-        FROM text_chunks
-        WHERE text_id = ?
-        ORDER BY chunk_index
-        LIMIT ? OFFSET ?
+        INSERT INTO text_split_settings (text_id, config_json, updated_at)
+        VALUES (?, ?, datetime('now'))
+        ON CONFLICT(text_id) DO UPDATE SET
+            config_json = excluded.config_json,
+            updated_at = excluded.updated_at
         "#,
     )
     .bind(id)
-    .bind(limit)
-    .bind(offset)
+    .bind(config_json)
+    .execute(&state.pool)
+    .await?;
+    Ok(Json(input.config))
+}
+
+async fn list_chapter_rules(State(state): State<AppState>) -> Result<Json<Vec<ChapterRuleView>>, ApiError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, name, pattern, enabled, created_at, updated_at
+        FROM chapter_rules
+        ORDER BY id
+        "#,
+    )
     .fetch_all(&state.pool)
     .await?;
+    Ok(Json(rows.into_iter().map(chapter_rule_from_row).collect()))
+}
 
-    let chunks = rows
+async fn create_chapter_rule(
+    State(state): State<AppState>,
+    Json(input): Json<CreateChapterRuleRequest>,
+) -> Result<Json<Value>, ApiError> {
+    validate_chapter_rule(&input.name, &input.pattern)?;
+    let id = sqlx::query(
+        r#"
+        INSERT INTO chapter_rules (name, pattern, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, datetime('now'), datetime('now'))
+        "#,
+    )
+    .bind(input.name.trim())
+    .bind(input.pattern.trim())
+    .bind(bool_to_i64(input.enabled.unwrap_or(true)))
+    .execute(&state.pool)
+    .await?
+    .last_insert_rowid();
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn update_chapter_rule(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<UpdateChapterRuleRequest>,
+) -> Result<Json<Value>, ApiError> {
+    validate_chapter_rule(&input.name, &input.pattern)?;
+    sqlx::query(
+        r#"
+        UPDATE chapter_rules
+        SET name = ?, pattern = ?, enabled = ?, updated_at = datetime('now')
+        WHERE id = ?
+        "#,
+    )
+    .bind(input.name.trim())
+    .bind(input.pattern.trim())
+    .bind(bool_to_i64(input.enabled))
+    .bind(id)
+    .execute(&state.pool)
+    .await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn delete_chapter_rule(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    sqlx::query("DELETE FROM chapter_rules WHERE id = ?")
+        .bind(id)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(json!({ "id": id, "deleted": true })))
+}
+
+async fn preview_chunks_for_text(
+    pool: &SqlitePool,
+    text_id: i64,
+    config: SplitConfig,
+    query: ChunkQuery,
+) -> Result<SplitPreviewResponse, ApiError> {
+    let content: String = sqlx::query_scalar("SELECT content FROM texts WHERE id = ?")
+        .bind(text_id)
+        .fetch_one(pool)
+        .await?;
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(50).clamp(1, 100);
+    let offset = ((page - 1) * page_size) as usize;
+    let chunks = split_text(
+        &content,
+        config.chunk_size_chars,
+        config.chunk_overlap_chars,
+        Some(&config.chapter_rules),
+    );
+    let total = chunks.len() as i64;
+    let page_chunks = chunks
         .into_iter()
-        .map(|row| TextChunkView {
-            id: row.get("id"),
-            chunk_index: row.get("chunk_index"),
-            start_char: row.get("start_char"),
-            end_char: row.get("end_char"),
-            chapter_hint: row.get("chapter_hint"),
-            estimated_tokens: row.get("estimated_tokens"),
-            content: row.get("content"),
-        })
+        .skip(offset)
+        .take(page_size as usize)
+        .map(split_chunk_from_new_chunk)
         .collect();
-
-    Ok(Json(TextChunksResponse {
-        chunks,
+    Ok(SplitPreviewResponse {
+        chunks: page_chunks,
         total,
         page,
         page_size,
-    }))
+        config,
+    })
+}
+
+async fn load_text_split_config(pool: &SqlitePool, text_id: i64) -> Result<SplitConfig, ApiError> {
+    ensure_text_exists(pool, text_id).await?;
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT config_json FROM text_split_settings WHERE text_id = ?")
+            .bind(text_id)
+            .fetch_optional(pool)
+            .await?;
+    if let Some(config_json) = stored {
+        return Ok(serde_json::from_str(&config_json)?);
+    }
+    Ok(SplitConfig {
+        chapter_rules: ChapterRuleConfig {
+            enabled: true,
+            patterns: load_enabled_chapter_patterns(pool).await?,
+        },
+        ..SplitConfig::default()
+    })
+}
+
+async fn load_enabled_chapter_patterns(pool: &SqlitePool) -> Result<Vec<String>, ApiError> {
+    let patterns: Vec<String> = sqlx::query_scalar(
+        "SELECT pattern FROM chapter_rules WHERE enabled = 1 ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?;
+    if patterns.is_empty() {
+        Ok(SplitConfig::default().chapter_rules.patterns)
+    } else {
+        Ok(patterns)
+    }
+}
+
+async fn ensure_text_exists(pool: &SqlitePool, text_id: i64) -> Result<(), ApiError> {
+    let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM texts WHERE id = ?")
+        .bind(text_id)
+        .fetch_one(pool)
+        .await?;
+    if exists == 0 {
+        return Err(ApiError::BadRequest(format!("text {text_id} not found")));
+    }
+    Ok(())
+}
+
+fn split_chunk_from_new_chunk(chunk: NewChunk) -> crate::models::SplitChunkView {
+    let char_count = chunk.content.chars().count() as i64;
+    crate::models::SplitChunkView {
+        id: chunk.chunk_index,
+        chunk_index: chunk.chunk_index,
+        start_char: chunk.start_char,
+        end_char: chunk.end_char,
+        char_count,
+        token_count: chunk.token_count,
+        chapter_hint: chunk.chapter_hint,
+        content: chunk.content,
+    }
 }
 
 async fn list_llm_providers(
@@ -352,7 +496,7 @@ async fn list_llm_providers(
         let provider_id: i64 = row.get("id");
         let model_rows = sqlx::query(
             r#"
-            SELECT m.id, m.provider_id, m.model_id, m.max_tokens, m.enabled,
+            SELECT m.id, m.provider_id, m.model_id, m.max_tokens, m.max_context_size, m.enabled,
                    m.default_batch_summary, m.default_state_delta, m.model_route_id,
                    m.created_at, m.updated_at, r.logical_name AS route_label
             FROM llm_models m
@@ -469,7 +613,7 @@ async fn create_llm_model(
     Path(provider_id): Path<i64>,
     Json(input): Json<CreateModelRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    validate_model_input(&input.model_id, input.max_tokens)?;
+    validate_model_input(&input.model_id, input.max_tokens, input.max_context_size)?;
     let provider = sqlx::query("SELECT name, base_url, api_key FROM llm_providers WHERE id = ?")
         .bind(provider_id)
         .fetch_one(&state.pool)
@@ -493,7 +637,7 @@ async fn update_llm_model(
     Path(id): Path<i64>,
     Json(input): Json<UpdateModelRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    validate_model_input(&input.model_id, input.max_tokens)?;
+    validate_model_input(&input.model_id, input.max_tokens, input.max_context_size)?;
     let row = sqlx::query(
         r#"
         SELECT m.provider_id, m.model_route_id, p.name AS provider_name
@@ -510,18 +654,26 @@ async fn update_llm_model(
         row.get::<String, _>("provider_name"),
         input.model_id
     );
-    let route_config =
-        openai_route_config_json(&state.pool, id, &input.model_id, input.max_tokens).await?;
+    let max_context_size = input.max_context_size.unwrap_or(input.max_tokens);
+    let route_config = openai_route_config_json(
+        &state.pool,
+        id,
+        &input.model_id,
+        input.max_tokens,
+        max_context_size,
+    )
+    .await?;
     let mut tx = state.pool.begin().await?;
     sqlx::query(
         r#"
         UPDATE llm_models
-        SET model_id = ?, max_tokens = ?, enabled = ?, updated_at = datetime('now')
+        SET model_id = ?, max_tokens = ?, max_context_size = ?, enabled = ?, updated_at = datetime('now')
         WHERE id = ?
         "#,
     )
     .bind(input.model_id)
     .bind(input.max_tokens)
+    .bind(max_context_size)
     .bind(bool_to_i64(input.enabled))
     .bind(id)
     .execute(&mut *tx)
@@ -894,18 +1046,31 @@ async fn create_job(
         Some(id) => id,
         None => default_model_route_id(&state.pool).await?,
     };
+    let model_max_context = model_max_context_size(&state.pool, model_route_id).await?;
+    let input_token_limit = input.input_token_limit.unwrap_or(model_max_context);
+    if input_token_limit <= 0 || input_token_limit > model_max_context {
+        return Err(ApiError::BadRequest(format!(
+            "input_token_limit must be between 1 and model max_context_size ({model_max_context})"
+        )));
+    }
+    let split_config = input
+        .split_config
+        .unwrap_or(load_text_split_config(&state.pool, input.text_id).await?);
+    let split_config_json = serde_json::to_string_pretty(&split_config)?;
     let id = sqlx::query(
         r#"
         INSERT INTO jobs
             (text_id, prompt_version_id, parameter_version_id, model_route_id, status,
-             created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'pending', datetime('now'), datetime('now'))
+             input_token_limit, split_config_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'pending', ?, ?, datetime('now'), datetime('now'))
         "#,
     )
     .bind(input.text_id)
     .bind(prompt_version_id)
     .bind(parameter_version_id)
     .bind(model_route_id)
+    .bind(input_token_limit)
+    .bind(split_config_json)
     .execute(&state.pool)
     .await?
     .last_insert_rowid();
@@ -1139,6 +1304,30 @@ fn text_from_row(row: sqlx::sqlite::SqliteRow) -> Result<TextListItem, ApiError>
     })
 }
 
+fn chapter_rule_from_row(row: sqlx::sqlite::SqliteRow) -> ChapterRuleView {
+    ChapterRuleView {
+        id: row.get("id"),
+        name: row.get("name"),
+        pattern: row.get("pattern"),
+        enabled: row.get::<i64, _>("enabled") != 0,
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+fn validate_chapter_rule(name: &str, pattern: &str) -> Result<(), ApiError> {
+    if name.trim().is_empty() {
+        return Err(ApiError::BadRequest("rule name is required".into()));
+    }
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return Err(ApiError::BadRequest("rule pattern is required".into()));
+    }
+    regex::Regex::new(pattern)
+        .map_err(|err| ApiError::BadRequest(format!("invalid regex: {err}")))?;
+    Ok(())
+}
+
 fn prompt_from_row(row: sqlx::sqlite::SqliteRow) -> Result<PromptVersionView, ApiError> {
     Ok(PromptVersionView {
         id: row.get("id"),
@@ -1219,6 +1408,10 @@ fn job_select_sql(suffix: &str) -> String {
 }
 
 fn job_from_row(row: sqlx::sqlite::SqliteRow) -> JobView {
+    let split_config_json = row
+        .try_get::<String, _>("split_config_json")
+        .unwrap_or_else(|_| "{}".to_string());
+    let split_config = serde_json::from_str(&split_config_json).unwrap_or_default();
     JobView {
         id: row.get("id"),
         text_id: row.get("text_id"),
@@ -1234,6 +1427,8 @@ fn job_from_row(row: sqlx::sqlite::SqliteRow) -> JobView {
         completed_batches: row.get("completed_batches"),
         total_state_updates: row.get("total_state_updates"),
         completed_state_updates: row.get("completed_state_updates"),
+        input_token_limit: row.try_get("input_token_limit").unwrap_or(8192),
+        split_config,
         current_error: row.get("current_error"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
@@ -1276,6 +1471,7 @@ fn model_from_row(row: sqlx::sqlite::SqliteRow) -> LlmModelView {
         provider_id: row.get("provider_id"),
         model_id: row.get("model_id"),
         max_tokens: row.get("max_tokens"),
+        max_context_size: row.try_get("max_context_size").unwrap_or_else(|_| row.get("max_tokens")),
         enabled: row.get::<i64, _>("enabled") != 0,
         default_batch_summary: row.get::<i64, _>("default_batch_summary") != 0,
         default_state_delta: row.get::<i64, _>("default_state_delta") != 0,
@@ -1305,12 +1501,21 @@ fn validate_provider_input(
     Ok(())
 }
 
-fn validate_model_input(model_id: &str, max_tokens: i64) -> Result<(), ApiError> {
+fn validate_model_input(
+    model_id: &str,
+    max_tokens: i64,
+    max_context_size: Option<i64>,
+) -> Result<(), ApiError> {
     if model_id.trim().is_empty() {
         return Err(ApiError::BadRequest("model_id is required".into()));
     }
     if max_tokens <= 0 {
         return Err(ApiError::BadRequest("max_tokens must be positive".into()));
+    }
+    if max_context_size.unwrap_or(max_tokens) <= 0 {
+        return Err(ApiError::BadRequest(
+            "max_context_size must be positive".into(),
+        ));
     }
     Ok(())
 }
@@ -1331,8 +1536,9 @@ async fn insert_llm_model(
     api_key: &str,
     input: CreateModelRequest,
 ) -> Result<i64, ApiError> {
-    validate_model_input(&input.model_id, input.max_tokens)?;
+    validate_model_input(&input.model_id, input.max_tokens, input.max_context_size)?;
     let enabled = input.enabled.unwrap_or(true);
+    let max_context_size = input.max_context_size.unwrap_or(input.max_tokens);
     let route_label = format!("{}:{}", provider_name, input.model_id.trim());
     let route_config = route_config_for_values(
         provider_id,
@@ -1341,6 +1547,7 @@ async fn insert_llm_model(
         api_key,
         input.model_id.trim(),
         input.max_tokens,
+        max_context_size,
     );
     let route_id = sqlx::query(
         r#"
@@ -1357,13 +1564,14 @@ async fn insert_llm_model(
     let model_id = sqlx::query(
         r#"
         INSERT INTO llm_models
-            (provider_id, model_id, max_tokens, enabled, model_route_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+            (provider_id, model_id, max_tokens, max_context_size, enabled, model_route_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
         "#,
     )
     .bind(provider_id)
     .bind(input.model_id.trim())
     .bind(input.max_tokens)
+    .bind(max_context_size)
     .bind(bool_to_i64(enabled))
     .bind(route_id)
     .execute(&mut **tx)
@@ -1376,6 +1584,7 @@ async fn insert_llm_model(
         api_key,
         input.model_id.trim(),
         input.max_tokens,
+        max_context_size,
     );
     sqlx::query("UPDATE model_routes SET config_json = ? WHERE id = ?")
         .bind(route_config)
@@ -1391,7 +1600,7 @@ async fn refresh_provider_model_routes(
 ) -> Result<(), ApiError> {
     let rows = sqlx::query(
         r#"
-        SELECT m.id, m.model_id, m.max_tokens, m.enabled, m.model_route_id, p.name, p.base_url, p.api_key
+        SELECT m.id, m.model_id, m.max_tokens, m.max_context_size, m.enabled, m.model_route_id, p.name, p.base_url, p.api_key
         FROM llm_models m
         JOIN llm_providers p ON p.id = m.provider_id
         WHERE m.provider_id = ?
@@ -1414,6 +1623,7 @@ async fn refresh_provider_model_routes(
                 &row.get::<String, _>("api_key"),
                 &row.get::<String, _>("model_id"),
                 row.get("max_tokens"),
+                row.get("max_context_size"),
             );
             sqlx::query(
                 "UPDATE model_routes SET logical_name = ?, config_json = ?, disabled = ? WHERE id = ?",
@@ -1434,6 +1644,7 @@ async fn openai_route_config_json(
     llm_model_row_id: i64,
     model_id: &str,
     max_tokens: i64,
+    max_context_size: i64,
 ) -> Result<String, ApiError> {
     let row = sqlx::query(
         r#"
@@ -1453,6 +1664,7 @@ async fn openai_route_config_json(
         &row.get::<String, _>("api_key"),
         model_id,
         max_tokens,
+        max_context_size,
     ))
 }
 
@@ -1463,6 +1675,7 @@ fn route_config_for_values(
     api_key: &str,
     model_id: &str,
     max_tokens: i64,
+    max_context_size: i64,
 ) -> String {
     json!({
         "provider_id": provider_id,
@@ -1470,7 +1683,8 @@ fn route_config_for_values(
         "base_url": base_url,
         "api_key": api_key,
         "model": model_id,
-        "max_tokens": max_tokens
+        "max_tokens": max_tokens,
+        "max_context_size": max_context_size
     })
     .to_string()
 }
@@ -1542,6 +1756,19 @@ async fn default_model_route_id(pool: &SqlitePool) -> Result<i64, ApiError> {
     .fetch_optional(pool)
     .await?;
     Ok(openai_route.unwrap_or(1))
+}
+
+async fn model_max_context_size(pool: &SqlitePool, model_route_id: i64) -> Result<i64, ApiError> {
+    if model_route_id == 1 {
+        return Ok(8192);
+    }
+    let value: Option<i64> = sqlx::query_scalar(
+        "SELECT max_context_size FROM llm_models WHERE model_route_id = ?",
+    )
+    .bind(model_route_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(value.unwrap_or(8192))
 }
 
 async fn delete_or_sanitize_route(pool: &SqlitePool, route_id: i64) -> Result<(), ApiError> {

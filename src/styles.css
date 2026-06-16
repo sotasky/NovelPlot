@@ -576,6 +576,108 @@ tbody tr:hover {
   width: min(920px, 100%);
 }
 
+.create-job-modal {
+  width: min(1200px, 95vw);
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  border: 1px solid #d8dee3;
+  border-radius: 8px;
+  background: #ffffff;
+  padding: 16px;
+  box-shadow: 0 18px 60px rgba(31, 41, 51, 0.22);
+}
+
+.create-job-top-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.create-job-top-row > label {
+  flex: 1;
+  min-width: 180px;
+}
+
+.create-job-columns {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  min-height: 300px;
+}
+
+.create-job-col {
+  border: 1px solid #edf0f2;
+  border-radius: 6px;
+  padding: 12px;
+  overflow-y: auto;
+  max-height: calc(100vh - 280px);
+}
+.create-job-col h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  color: #374151;
+}
+
+.create-job-preview .empty-hint {
+  text-align: center;
+  color: #999;
+  padding: 32px 16px;
+  font-size: 13px;
+}
+
+.preview-summary {
+  margin-bottom: 8px;
+  color: #666;
+  font-size: 13px;
+}
+
+.preview-chunk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.preview-chunk-item {
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.preview-chunk-header {
+  padding: 10px 12px;
+  cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+  background: #fff;
+}
+.preview-chunk-header:hover {
+  background: #f9fafb;
+}
+
+.preview-chapter-hint {
+  margin-left: 10px;
+  color: #6b7280;
+  font-size: 12px;
+}
+
+.preview-chunk-meta {
+  color: #9ca3af;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.preview-chunk-content {
+  padding: 10px 12px;
+  border-top: 1px solid #e5e7eb;
+  background: #f9fafb;
+  white-space: pre-wrap;
+  font-size: 13px;
+  line-height: 1.6;
+  max-height: 260px;
+  overflow-y: auto;
+}
 .task-event-list {
   max-height: 260px;
   overflow: auto;
@@ -731,6 +833,24 @@ pre {
 }
 
 @media (max-width: 920px) {
+.inline-edit {
+  width: 80px;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.inline-edit:hover {
+  border-color: #d0d5da;
+}
+.inline-edit:focus {
+  outline: none;
+  border-color: #4a90d9;
+  background: #fff;
+}
   .app-shell {
     grid-template-columns: 1fr;
   }

@@ -1,0 +1,22 @@
+services:
+  backend:
+    build:
+      context: .
+      target: backend
+    environment:
+      NOVELPLOT_BIND: 0.0.0.0:27789
+      DATABASE_URL: sqlite:///data/novelplot.db
+    volumes:
+      - ./novelplot-data:/data
+      # - ./backend/novelplot.db:/data/novelplot.db
+    expose:
+      - "27789"
+
+  frontend:
+    build:
+      context: .
+      target: frontend
+    depends_on:
+      - backend
+    ports:
+      - "42819:80"
